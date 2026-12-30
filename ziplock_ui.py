@@ -54,13 +54,14 @@ class Theme:
         self.button("Quiet", WHITE, WHITE, MUTED, BG, (8, 6))
         self.button("Cancel", WHITE, "#f1cbd0", RED, "#fff0f0", (20, 11))
         self.surface("Choice", WHITE, LINE, WHITE, 7, [
+            ("disabled", BG, LINE),
             ("focus selected", TINT, BLUE), ("focus", BG, BLUE),
             ("selected", TINT, "#95adff"), ("active", BG, LINE)])
         style.layout("Choice.TRadiobutton", [("Choice", {"sticky": "nswe", "children": [
             ("Radiobutton.padding", {"sticky": "nswe", "children": [
                 ("Radiobutton.label", {"sticky": ""})]})]})])
         style.configure("Choice.TRadiobutton", padding=p(8), foreground=MUTED, font=self.font(14, True))
-        style.map("Choice.TRadiobutton", foreground=[("selected", BLUE)])
+        style.map("Choice.TRadiobutton", foreground=[("disabled", "#8998ad"), ("selected", BLUE)])
 
     def px(self, n):
         return round(n * self.scale)

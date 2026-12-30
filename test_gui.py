@@ -90,6 +90,20 @@ class QueueTests(unittest.TestCase):
         self.assertGreaterEqual(entry.winfo_height(), entry.winfo_reqheight())
         self.assertLess(entry.winfo_rooty() + entry.winfo_height(), self.gui.start_btn.winfo_rooty())
 
+    def test_output_format(self):
+        src = self.folder / "文件.7z"
+        src.touch()
+        self.drop(src)
+        self.assertEqual(self.gui.format_var.get(), "original")
+        buttons = self.gui.zip_choices.winfo_children()
+        self.assertTrue(all(b.instate(["disabled"]) for b in buttons))
+        self.gui.format_var.set("zip")
+        self.gui._toggle_format()
+        self.assertTrue(all(not b.instate(["disabled"]) for b in buttons))
+        self.gui.format_var.set("original")
+        self.drop(self.archive)
+        self.assertTrue(all(not b.instate(["disabled"]) for b in buttons))
+
 
 if __name__ == "__main__":
     unittest.main()

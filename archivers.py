@@ -79,11 +79,12 @@ def discover_tools():
     return list(results.values())
 
 
-def _winrar_options(pwd):
+def _winrar_options(pwd, encrypt_headers=False):
     # WinRAR 会截断超长密码，不能让任务在密码被改动后报告成功。
     if len(pwd.encode("utf-16-le")) // 2 > 127:
         raise ValueError("WinRAR 密码最长为 127 个字符，请缩短密码或切换压缩软件")
-    return ["-cfg-", "-ibck", "-inul", "-y", "-p" + (pwd or "-")]
+    switch = "-hp" if encrypt_headers else "-p"
+    return ["-cfg-", "-ibck", "-inul", "-y", switch + (pwd or "-")]
 
 
 def read_command(tool, src, pwd, destination=None):
@@ -140,3 +141,34 @@ def zip_command(tool, target, pwd, store_only):
                 "-m" + level, target, "*"]
     return [tool, "a", "-tzip", "-mx=" + level, "-mem=ZipCrypto", "-mcu=on",
             "-p" + pwd, "-y", "-bsp0", "--", target, "*"]
+
+
+NATIVE_WRITERS = {".rar": (WINRAR,), ".7z": (SEVENZIP, BANDIZIP)}
+
+
+def native_writer(ext, preferred, tools):
+    """优先使用选中的程序，读取能力不代表可以写出该格式。"""
+    compatible = NATIVE_WRITERS[ext]
+    for path in (preferred, *tools):
+        if path and tool_name(path) in compatible:
+            return path
+    required = " 或 ".join(compatible)
+    raise ValueError(f"保留 {ext[1:].upper()} 格式需要 {required}，请安装或在「压缩软件」中指定程序")
+
+
+def native_command(tool, target, pwd, store_only):
+    """用对应的原生格式打包，工作目录必须是本次解压目录。"""
+    kind = tool_name(tool)
+    ext = os.path.splitext(target)[1].lower()
+    if kind not in NATIVE_WRITERS.get(ext, ()):
+        raise ValueError(f"{kind} 无法创建 {ext} 压缩包")
+    if not pwd:
+        raise ValueError("新密码不能为空")
+    level = "0" if store_only else "5"
+    if kind == WINRAR:
+        return [tool, "a", *_winrar_options(pwd, encrypt_headers=True),
+                "-afrar", "-r", "-m" + level, target, "*"]
+    if kind == SEVENZIP:
+        return [tool, "a", "-t7z", "-mhe=on", "-mx=" + level, "-p" + pwd,
+                "-y", "-bsp0", "--", target, "*"]
+    return [tool, "c", "-fmt:7z", "-y", "-r", "-l:" + level, "-p:" + pwd, target, "*"]

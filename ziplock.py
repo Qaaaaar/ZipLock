@@ -4,7 +4,7 @@ ZipLock — 批量解压、添加密码、重新压缩工具
 
 流程：解压源压缩包 -> 逐文件核对(名称/大小/CRC32) -> 用密码重新压缩
       -> 新包结构校验 + 密码完整性校验 -> 替换原文件 / 另存到指定目录
-支持 zip / rar / 7z 源包，可选 Bandizip、7-Zip 或 WinRAR，输出加密 ZIP。
+支持 ZIP / RAR / 7Z，默认保留原格式，也可统一输出加密 ZIP。
 """
 import os
 import sys
@@ -16,10 +16,9 @@ import shutil
 import zipfile
 import threading
 import subprocess
-import traceback
 from dataclasses import dataclass
-from archivers import (BANDIZIP, WINRAR, discover_tools, read_command, read_error,
-                       resolve_tool, tool_name, zip_command)
+from archivers import (BANDIZIP, WINRAR, discover_tools, native_command, native_writer,
+                       read_command, read_error, resolve_tool, tool_name, zip_command)
 
 try:
     import pyzipper
@@ -35,7 +34,7 @@ else:
     from ziplock_ui import BG, BLUE, GREEN, INK, LINE, MUTED, RED, TINT, WHITE, DropArea, Theme
 
 APP_NAME = "ZipLock"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 APP_TITLE = f"ZipLock v{VERSION} · 批量压缩包加密"
 SUPPORTED_EXT = (".zip", ".rar", ".7z")
 CHUNK = 8 * 1024 * 1024
@@ -148,17 +147,24 @@ class JobOptions:
     enc_mode: str = "zipcrypto"          # zipcrypto | aes
     replace_original: bool = True
     output_dir: str = ""
-    store_only: bool = True              # True: ZIP_STORED(仅存储，图片视频最快) False: DEFLATED
+    store_only: bool = True              # 仅存储，关闭时使用目标格式的压缩算法
     allow_encrypted_source: bool = False
     source_password: str = ""
     overwrite_existing: bool = False
     tool_path: str = ""
     verify_wrong_password: bool = True   # 首个成功包做错误密码反例校验
     bz_path: str = ""                   # 兼容旧版 JobOptions(bz_path=...)
+    output_format: str = "original"      # original | zip
+    available_tools: tuple = ()
 
     def __post_init__(self):
         if not self.tool_path:
             self.tool_path = self.bz_path
+        if self.output_format not in ("original", "zip"):
+            raise ValueError("不支持的输出格式")
+
+    def target_ext(self, src):
+        return ".zip" if self.output_format == "zip" else os.path.splitext(src)[1].lower()
 
 
 # ---------------------------------------------------------------- 核心处理
@@ -213,8 +219,11 @@ def extract_archive(tool, src, ex_dir, pwd, log):
 
 def collect_files(ex_dir):
     """返回解压目录下所有文件的相对路径（正斜杠，排序）。"""
+    def on_error(exc):
+        raise exc
+
     out = []
-    for root, _, fns in os.walk(ex_dir):
+    for root, _, fns in os.walk(ex_dir, onerror=on_error):
         for fn in fns:
             rel = os.path.relpath(os.path.join(root, fn), ex_dir).replace(os.sep, "/")
             out.append(rel)
@@ -348,20 +357,51 @@ def wrong_password_rejected(out_path, password):
         return True, type(e).__name__
 
 
-def save_verified_zip(src, out_zip, opts):
-    """只在新 ZIP 已校验完毕后调用。转换格式时不能沿用 .rar / .7z 后缀。"""
+def file_manifest(folder, names, check_cancel):
+    result = []
+    for name in names:
+        check_cancel()
+        path = os.path.join(folder, name)
+        result.append((name, os.path.getsize(path), crc32_file(path)))
+    return result
+
+
+def verify_native_archive(tool, archive, pwd, expected, verify_dir, check_cancel):
+    """确认实际格式及加密状态，并用新密码独立解压，逐文件比对。"""
+    signatures = {".7z": b"7z\xbc\xaf\x27\x1c", ".rar": b"Rar!\x1a\x07"}
+    ext = os.path.splitext(archive)[1].lower()
+    with open(archive, "rb") as f:
+        if not f.read(8).startswith(signatures[ext]):
+            raise RuntimeError("新包实际格式与目标格式不符")
+    rc, out = run_cmd(read_command(tool, archive, ""))
+    if read_error(tool, rc, out) != "password":
+        raise RuntimeError("无法确认新包已加密，原件已保留")
+    check_cancel()
+    rc, out = run_cmd(read_command(tool, archive, pwd, verify_dir))
+    if read_error(tool, rc, out, testing=False):
+        raise RuntimeError("使用新密码解压校验失败，原件已保留")
+    actual = file_manifest(verify_dir, collect_files(verify_dir), check_cancel)
+    if actual != expected:
+        raise RuntimeError("新包文件名、大小或 CRC32 与原内容不一致")
+
+
+def save_verified_archive(src, packed, opts):
+    """保留格式时按原文件名保存，仅显式转 ZIP 时改变后缀。"""
     folder, name = os.path.split(src)
     stem, ext = os.path.splitext(name)
-    converting = ext.lower() != ".zip"
+    target_ext = opts.target_ext(src)
+    converting = target_ext != ext.lower()
+    if os.path.splitext(packed)[1].lower() != target_ext:
+        raise ValueError("输出文件与所选格式不符")
     if opts.replace_original and not converting:
-        os.replace(out_zip, src)
+        os.replace(packed, src)
         return "已替换原文件"
 
     dest_dir = folder if opts.replace_original else (
         opts.output_dir or os.path.join(folder, "ZipLock加密输出"))
     os.makedirs(dest_dir, exist_ok=True)
     if converting:
-        ext = ".zip"
+        ext = target_ext
     dest = os.path.join(dest_dir, stem + ext)
     # 同目录可能还有待处理的同名 ZIP；转换时不能覆盖它。
     overwrite = (not opts.replace_original and opts.overwrite_existing
@@ -373,13 +413,13 @@ def save_verified_zip(src, out_zip, opts):
             k += 1
     if opts.replace_original:
         # 先把校验好的 ZIP 移到源目录。Windows 上若目标已存在，rename 会失败。
-        os.rename(out_zip, dest)
+        os.rename(packed, dest)
         try:
             os.remove(src)
         except OSError:
             return f"已生成 {os.path.basename(dest)}，原件未能移除"
         return f"已替换为 {os.path.basename(dest)}"
-    shutil.move(out_zip, dest)
+    shutil.move(packed, dest)
     return "已另存: " + os.path.basename(dest)
 
 
@@ -392,6 +432,8 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
     src = os.path.abspath(src)
     name = os.path.basename(src)
     t0 = time.time()
+    if not opts.password:
+        return "error", "新密码不能为空"
     if not os.path.isfile(src):
         return "error", "文件不存在"
     if os.path.getsize(src) == 0:
@@ -427,12 +469,20 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
         if failure:
             return failure
 
-    check_cancel()
+    target_ext = opts.target_ext(src)
+    if target_ext != ".zip":
+        try:
+            writer = native_writer(target_ext, opts.tool_path, opts.available_tools)
+        except ValueError as exc:
+            return "error", str(exc)
+
+    if cancel.is_set():
+        return "cancelled", "已取消"
     parent = os.path.dirname(src)
     run_id = uuid.uuid4().hex[:8]
     work = os.path.join(parent, "_ziplock_tmp_" + run_id)
     ex_dir = os.path.join(work, "extract")
-    out_zip = os.path.join(work, "packed.zip")
+    packed = os.path.join(work, "packed" + target_ext)
     os.makedirs(ex_dir, exist_ok=True)
     try:
         ok, err = extract_archive(opts.tool_path, src, ex_dir, pwd_for_src, log)
@@ -453,33 +503,43 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
         else:
             log("  已解压 %d 个文件（非 ZIP 源包，按解压结果校验）" % len(names))
 
-        expected = []
-        for n in names:
-            p = os.path.join(ex_dir, *n.split("/"))
-            expected.append((n, os.path.getsize(p), crc32_file(p)))
+        expected = file_manifest(ex_dir, names, check_cancel)
         check_cancel()
 
-        log("  正在用密码重新压缩（%s）..." % ("AES-256" if opts.enc_mode == "aes" else "ZipCrypto"))
-        if opts.enc_mode == "aes":
-            create_zip_aes(out_zip, ex_dir, names, opts, log)
+        if target_ext == ".zip":
+            method = "AES-256" if opts.enc_mode == "aes" else "ZipCrypto"
+            log(f"  正在生成 ZIP（{method}）...")
+            if opts.enc_mode == "aes":
+                create_zip_aes(packed, ex_dir, names, opts, log)
+            else:
+                if not opts.tool_path:
+                    return "error", "ZipCrypto 模式请先选择 Bandizip、7-Zip 或 WinRAR"
+                create_zip_crypto(opts.tool_path, packed, ex_dir, names, opts, log)
+            check_cancel()
+            log("  正在校验新包结构与密码...")
+            verify_new_zip(packed, expected, opts, log)
+            if do_negative_test and opts.verify_wrong_password:
+                ok, detail = wrong_password_rejected(packed, opts.password)
+                if not ok:
+                    raise RuntimeError("错误密码反例校验失败: " + detail)
+                log("  错误密码反例校验通过（%s）" % detail)
         else:
-            if not opts.tool_path:
-                return "error", "ZipCrypto 模式请先选择 Bandizip、7-Zip 或 WinRAR"
-            create_zip_crypto(opts.tool_path, out_zip, ex_dir, names, opts, log)
-        check_cancel()
-
-        log("  正在校验新包结构与密码...")
-        verify_new_zip(out_zip, expected, opts, log)
-        if do_negative_test and opts.verify_wrong_password:
-            ok, detail = wrong_password_rejected(out_zip, opts.password)
-            if not ok:
-                raise RuntimeError("错误密码反例校验失败: " + detail)
-            log("  错误密码反例校验通过（%s）" % detail)
+            log(f"  正在使用 {tool_name(writer)} 生成加密 {target_ext[1:].upper()}...")
+            cmd = native_command(writer, packed, opts.password, opts.store_only)
+            rc, _ = run_cmd(cmd, cwd=ex_dir)
+            if rc or not os.path.isfile(packed):
+                raise RuntimeError(f"{tool_name(writer)} 打包失败（代码 {rc}）")
+            check_cancel()
+            log("  正在校验格式、密码和文件内容...")
+            cleanup_dir(ex_dir)
+            verify_dir = os.path.join(work, "verify")
+            os.mkdir(verify_dir)
+            verify_native_archive(writer, packed, opts.password, expected, verify_dir, check_cancel)
         check_cancel()
 
         # 到这里新包已完全验证，才动源文件
-        size = human_size(os.path.getsize(out_zip))
-        action = save_verified_zip(src, out_zip, opts)
+        size = human_size(os.path.getsize(packed))
+        action = save_verified_archive(src, packed, opts)
         note = "%s · %s · %.1fs" % (action, size, time.time() - t0)
         log("完成: %s (%s)" % (name, note))
         return "done", note
@@ -489,11 +549,6 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
         return "error", str(e)[:180]
     finally:
         # 只清理本次执行的临时目录，绝不触碰源文件
-        if os.path.exists(out_zip):
-            try:
-                os.remove(out_zip)
-            except Exception:
-                pass
         cleanup_dir(work)
 
 
@@ -511,9 +566,8 @@ class JobRunner(threading.Thread):
     def run(self):
         stats = {"done": 0, "skip": 0, "error": 0, "cancelled": 0}
         self.events.put(("progress", 0, len(self.files)))
-        self.events.put(("log", "开始处理，共 %d 个文件｜加密方式: %s｜密码长度: %d" % (
-            len(self.files), "AES-256" if self.opts.enc_mode == "aes" else "ZipCrypto",
-            len(self.opts.password))))
+        format_label = "保留原格式" if self.opts.output_format == "original" else "统一转 ZIP"
+        self.events.put(("log", f"开始处理，共 {len(self.files)} 个文件｜{format_label}"))
         for idx, path in enumerate(self.files, 1):
             if self.cancel.is_set():
                 self.events.put(("log", "用户取消，中止剩余任务"))
@@ -522,7 +576,7 @@ class JobRunner(threading.Thread):
             self.events.put(("progress", idx - 1, len(self.files)))
             self.events.put(("log", "[%d/%d] %s" % (idx, len(self.files), os.path.basename(path))))
             log = lambda m: self.events.put(("log", "  " + m))
-            do_neg = (not self.negative_done)
+            do_neg = not self.negative_done and self.opts.target_ext(path) == ".zip"
             # 预检期间也可能收到取消请求，或遇到已移走、无权访问的文件。
             try:
                 status, note = process_one(path, self.opts, idx, log, self.cancel, do_neg)
@@ -557,7 +611,9 @@ def cli_main(argv):
     ap = argparse.ArgumentParser(description="ZipLock 命令行模式")
     ap.add_argument("--path", nargs="+", required=True, help="文件或文件夹")
     ap.add_argument("--password", required=True)
-    ap.add_argument("--enc", choices=("zipcrypto", "aes"), default="zipcrypto")
+    ap.add_argument("--format", choices=("original", "zip"), default="original",
+                    help="默认保留原格式，zip 统一转为 ZIP")
+    ap.add_argument("--enc", choices=("zipcrypto", "aes"), default="zipcrypto", help="仅用于 ZIP 输出")
     ap.add_argument("--mode", choices=("replace", "copy"), default="replace")
     ap.add_argument("--output", default="")
     ap.add_argument("--tool", "--bz", help="指定 bz.exe、7z.exe、7zz.exe 或 WinRAR.exe 的路径")
@@ -566,7 +622,8 @@ def cli_main(argv):
     ap.add_argument("--report", default="")
     args = ap.parse_args(argv)
     try:
-        tool = resolve_tool(args.tool) if args.tool else next(iter(discover_tools()), "")
+        tools = discover_tools()
+        tool = resolve_tool(args.tool) if args.tool else next(iter(tools), "")
     except ValueError as exc:
         ap.error(str(exc))
     if not args.password:
@@ -588,6 +645,7 @@ def cli_main(argv):
         replace_original=(args.mode == "replace"), output_dir=args.output,
         allow_encrypted_source=args.allow_encrypted,
         source_password=args.source_password, tool_path=tool,
+        available_tools=tuple(tools), output_format=args.format,
     )
     lines = []
     stats = {"done": 0, "skip": 0, "error": 0, "cancelled": 0}
@@ -600,7 +658,7 @@ def cli_main(argv):
         print("[%d/%d] %s" % (idx, len(files), os.path.basename(f)), flush=True)
         st, note = process_one(f, opts, idx, log, threading.Event(),
                                do_negative_test=(not neg_done))
-        if st == "done" and not neg_done:
+        if st == "done" and opts.target_ext(f) == ".zip":
             neg_done = True
         stats[st] += 1
         print("  -> %s : %s" % (st, note), flush=True)
@@ -769,21 +827,27 @@ class ZipLockGUI:
         self.pwd_var, self.pwd2_var = tk.StringVar(), tk.StringVar()
         self.src_pwd_var, self.out_var = tk.StringVar(), tk.StringVar()
         self.enc_var = tk.StringVar(value="zipcrypto")
+        self.format_var = tk.StringVar(value="original")
         self.mode_var = tk.IntVar(value=1)
         self.store_var = tk.BooleanVar(value=True)
         self.enc_src_var, self.overwrite_var = tk.BooleanVar(), tk.BooleanVar()
 
-        def choices(title, var, options, command):
+        def choices(title, var, options, command, inline=False):
             group = tk.Frame(parent)
             group.pack(fill="x", expand=True, pady=p(2))
-            tk.Label(group, text=title, font=font(14, True)).pack(anchor="w", pady=(0, p(4)))
+            label = tk.Label(group, text=title, font=font(14, True), anchor="w")
+            if inline:
+                label.configure(width=8)
+                label.pack(side="left")
+            else:
+                label.pack(anchor="w", pady=(0, p(4)))
             row = tk.Frame(group)
-            row.pack(fill="x")
+            row.pack(fill="x", expand=True)
             row.columnconfigure((0, 1), weight=1, uniform="half")
             for i, (value, text) in enumerate(options):
                 ttk.Radiobutton(row, text=text, variable=var, value=value, style="Choice.TRadiobutton",
                                 command=command).grid(row=0, column=i, sticky="ew", padx=(p(8*i), 0))
-            return group
+            return group, row
 
         labels = []
         def password(title, variable):
@@ -804,13 +868,15 @@ class ZipLockGUI:
                 label.pack_configure(side=side)
         parent.bind("<Configure>", resize)
 
-        enc = choices("加密方式", self.enc_var, [("zipcrypto", "ZipCrypto"), ("aes", "AES-256")], self._toggle_enc)
-        self.enc_hint = tk.Label(enc, fg=MUTED, font=font(12))
-        self.enc_hint.pack(anchor="w", pady=(p(3), 0))
-        self._toggle_enc()
+        choices("输出格式", self.format_var, [("original", "保留原格式"), ("zip", "统一转 ZIP")],
+                self._toggle_format, inline=True)
+        _, self.zip_choices = choices("ZIP 加密", self.enc_var, [("zipcrypto", "ZipCrypto"), ("aes", "AES-256")],
+                                      self._toggle_format, inline=True)
+        self.enc_hint = tk.Label(parent, fg=MUTED, font=font(12))
+        self.enc_hint.pack(anchor="w")
 
-        output = choices("输出方式", self.mode_var, [(1, "验证后替换"), (0, "另存到文件夹")], self._toggle_mode)
-        self.replace_hint = tk.Label(output, text="校验后替换原件，RAR / 7Z 将转为 ZIP。", fg=MUTED, font=font(12))
+        output, _ = choices("输出方式", self.mode_var, [(1, "验证后替换"), (0, "另存到文件夹")], self._toggle_mode)
+        self.replace_hint = tk.Label(output, fg=MUTED, font=font(12))
         self.copy_options = tk.Frame(output)
         row = tk.Frame(self.copy_options)
         row.pack(fill="x", pady=(0, p(6)))
@@ -831,6 +897,7 @@ class ZipLockGUI:
         self.src_pwd_entry = ttk.Entry(self.source_row, textvariable=self.src_pwd_var, show="●",
                                        style="Field.TEntry", width=1)
         self.src_pwd_entry.pack(fill="x", expand=True)
+        self._toggle_format()
         self._toggle_mode()
 
     def _refresh_tool(self):
@@ -843,9 +910,26 @@ class ZipLockGUI:
         for entry in (self.pwd_entry, self.pwd2_entry, self.src_pwd_entry):
             entry.configure(show="" if self.show_var.get() else "●")
 
-    def _toggle_enc(self):
-        self.enc_hint.configure(text="兼容性较好，安全性较低。" if self.enc_var.get() == "zipcrypto"
-                                else "强加密，需使用支持 AES 的解压软件。")
+    def _toggle_format(self):
+        keep = self.format_var.get() == "original"
+        extensions = {os.path.splitext(path)[1].lower() for path in self.files}
+        zip_active = not keep or not extensions or ".zip" in extensions
+        for button in self.zip_choices.winfo_children():
+            button.configure(state="normal" if zip_active else "disabled")
+        self.replace_hint.configure(text="校验通过后按原文件名替换。" if keep else
+                                    "校验后替换原件，RAR / 7Z 将转为 ZIP。")
+        if keep and extensions.intersection({".rar", ".7z"}):
+            hint = "RAR 和 7Z 使用各自格式的加密方式。"
+            for ext in sorted(extensions - {".zip"}):
+                try:
+                    native_writer(ext, self.tool_path, self.tools)
+                except ValueError as exc:
+                    self.enc_hint.configure(text=str(exc).split("，")[0], fg=RED)
+                    return
+        else:
+            hint = ("ZipCrypto 兼容性较好，安全性较低。" if self.enc_var.get() == "zipcrypto"
+                    else "强加密，需使用支持 AES 的解压软件。")
+        self.enc_hint.configure(text=hint, fg=MUTED)
 
     def _toggle_mode(self):
         self.replace_hint.pack_forget()
@@ -902,6 +986,7 @@ class ZipLockGUI:
         return "copy"
 
     def _refresh_queue(self):
+        self._toggle_format()
         self.count_label.configure(text=str(len(self.files)))
         if self.files:
             self.drop_area.place_forget()
@@ -1044,6 +1129,7 @@ class ZipLockGUI:
             self.tools.append(path)
         self.tool_path = path
         self._refresh_tool()
+        self._toggle_format()
         self._log(f"已选择 {tool_name(path)}  ·  {path}")
 
     def save_log(self):
@@ -1082,7 +1168,7 @@ class ZipLockGUI:
             allow_encrypted_source=self.enc_src_var.get(),
             source_password=self.src_pwd_var.get(),
             overwrite_existing=self.overwrite_var.get(),
-            tool_path=self.tool_path,
+            tool_path=self.tool_path, available_tools=tuple(self.tools), output_format=self.format_var.get(),
         )
         self.runner = JobRunner(self.files, opts, self.events)
         self._set_busy(True)

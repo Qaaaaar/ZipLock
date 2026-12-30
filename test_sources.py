@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ziplock
+import archivers
 
 
 class SourceTests(unittest.TestCase):
@@ -22,7 +23,69 @@ class SourceTests(unittest.TestCase):
     def process(self, src):
         return ziplock.process_one(str(src), self.opts, 1, self.logs.append, threading.Event())
 
+    def test_missing_rar_writer_does_not_convert(self):
+        src = self.folder / "资料.rar"
+        src.write_bytes(b"original")
+        self.opts.replace_original = True
+        with patch("ziplock.run_cmd", return_value=(0, "All OK")) as run:
+            status, note = self.process(src)
+            run.assert_called_once()
+        self.assertEqual(status, "error")
+        self.assertIn("WinRAR", note)
+        self.assertEqual(src.read_bytes(), b"original")
+        self.assertFalse(src.with_suffix(".zip").exists())
+
+    def test_verification_failure_never_replaces_source(self):
+        src = self.folder / "backup.7z"
+        src.write_bytes(b"original")
+        self.opts.replace_original = True
+        for failure in ("format", "unencrypted", "changed"):
+            def run(cmd, cwd=None):
+                if cmd[1] == "t" and cmd[-1] != str(src):
+                    return (0, "All OK") if failure == "unencrypted" else (14, "Invalid password")
+                if cmd[1] == "x":
+                    folder = Path(next(a[3:] for a in cmd if a.startswith("-o:")))
+                    (folder / "a.txt").write_bytes(b"aa" if cmd[-1] == str(src) else b"bb")
+                if cmd[1] == "c":
+                    Path(cmd[-2]).write_bytes(b"PK" if failure == "format" else b"7z\xbc\xaf\x27\x1c\x00\x04")
+                return 0, "All OK"
+
+            with self.subTest(failure=failure), patch("ziplock.run_cmd", side_effect=run):
+                status, note = self.process(src)
+                self.assertEqual(status, "error")
+                self.assertIn({"format": "实际格式", "unencrypted": "加密", "changed": "CRC32"}[failure], note)
+                self.assertEqual(src.read_bytes(), b"original")
+                self.assertFalse(list(self.folder.glob("_ziplock_tmp_*")))
+
+    def test_installed_native_writers(self):
+        tools = archivers.discover_tools()
+        if not tools:
+            self.skipTest("需要压缩软件")
+        data_dir = self.folder / "source"
+        data_dir.mkdir()
+        (data_dir / "内部 文件.txt").write_bytes(b"contents")
+        for index, tool in enumerate(tools):
+            kind = archivers.tool_name(tool)
+            ext = ".RAR" if kind == archivers.WINRAR else ".7Z"
+            src = self.folder / f"资料 {index}{ext}"
+            cmd = archivers.native_command(tool, str(src), self.opts.source_password, True)
+            with self.subTest(tool=kind):
+                self.assertEqual(ziplock.run_cmd(cmd, cwd=data_dir, timeout=20)[0], 0)
+                original = src.read_bytes()
+                self.opts.tool_path = tool
+                self.opts.replace_original = False
+                self.assertEqual(self.process(src)[0], "done")
+                self.assertEqual(src.read_bytes(), original)
+                self.opts.replace_original = True
+                self.assertEqual(self.process(src)[0], "done")
+                for target in (src, Path(self.opts.output_dir) / src.name):
+                    self.assertTrue(target.read_bytes().startswith(b"Rar!" if ext == ".RAR" else b"7z\xbc\xaf"))
+                    self.assertFalse(target.with_suffix(".zip").exists())
+                    self.assertIsNone(ziplock.check_source(tool, str(target), self.opts.password, True))
+                    self.assertEqual(ziplock.check_source(tool, str(target), "", False)[0], "skip")
+
     def test_password_used_for_both_test_and_extract(self):
+        self.opts.output_format = "zip"
         for suffix in (".RAR", ".7z"):
             with self.subTest(suffix=suffix), patch("ziplock.run_cmd") as run:
                 src = self.folder / ("文件" + suffix)
@@ -61,6 +124,7 @@ class SourceTests(unittest.TestCase):
             self.assertFalse(src.with_suffix(".zip").exists())
 
     def test_replace_does_not_clobber_existing_zip(self):
+        self.opts.output_format = "zip"
         src = self.folder / "backup.rar"
         src.write_bytes(b"original")
         collision = src.with_suffix(".zip")
@@ -70,15 +134,16 @@ class SourceTests(unittest.TestCase):
         self.opts.replace_original = True
         with patch("ziplock.os.rename", side_effect=PermissionError):
             with self.assertRaises(PermissionError):
-                ziplock.save_verified_zip(str(src), str(packed), self.opts)
+                ziplock.save_verified_archive(str(src), str(packed), self.opts)
         self.assertEqual(src.read_bytes(), b"original")
-        ziplock.save_verified_zip(str(src), str(packed), self.opts)
+        ziplock.save_verified_archive(str(src), str(packed), self.opts)
         self.assertFalse(src.exists())
         self.assertEqual(collision.read_bytes(), b"keep")
         self.assertEqual((self.folder / "backup_加密1.zip").read_bytes(), b"verified")
 
     @unittest.skipUnless(ziplock.find_bandizip(), "需要 Bandizip")
     def test_encrypted_7z_to_zip(self):
+        self.opts.output_format = "zip"
         self.opts.tool_path = ziplock.find_bandizip()
         src = self.folder / "测试 archive.7z"
         data = self.folder / "中文 文件.txt"

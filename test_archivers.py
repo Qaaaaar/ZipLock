@@ -12,6 +12,14 @@ import ziplock
 
 
 class ArchiverTests(unittest.TestCase):
+    def test_writer_selection_for_mixed_queue(self):
+        tools = ["7z.exe", "WinRAR.exe", "bz.exe"]
+        self.assertEqual(archivers.native_writer(".rar", "7z.exe", tools), "WinRAR.exe")
+        self.assertEqual(archivers.native_writer(".7z", "WinRAR.exe", tools), "7z.exe")
+        self.assertEqual(archivers.native_writer(".7z", "bz.exe", tools), "bz.exe")
+        with self.assertRaisesRegex(ValueError, "7-Zip"):
+            archivers.native_writer(".7z", "WinRAR.exe", [])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -41,7 +49,7 @@ class ArchiverTests(unittest.TestCase):
     def test_winrar_empty_result_keeps_source(self):
         src = self.folder / "hidden.7z"
         src.write_bytes(b"protected")
-        opts = ziplock.JobOptions(password="new", tool_path="WinRAR.exe")
+        opts = ziplock.JobOptions(password="new", tool_path="WinRAR.exe", output_format="zip")
         with patch("ziplock.run_cmd", return_value=(0, "")):
             for enabled, expected in [(False, "skip"), (True, "error")]:
                 opts.allow_encrypted_source = enabled
