@@ -6,7 +6,7 @@
 
 ## 功能介绍
 
-- **批量导入**：多选文件或整个文件夹递归查找，支持 `.zip` / `.rar` / `.7z`
+- **批量导入**：从资源管理器拖入多个文件和文件夹，也可点击按钮选择。自动扫描子文件夹、过滤重复路径，支持 `.zip` / `.rar` / `.7z`
 - **密码设置**：密码输入 + 确认 + 显示/隐藏切换；密码不写死在程序里
 - **两种加密方式**
   - `ZipCrypto`：传统 ZIP 加密，Bandizip / WinRAR / 7-Zip / 各类手机解压软件普遍兼容，安全性较弱
@@ -27,7 +27,7 @@
 - **Bandizip**（需要其中的命令行程序 `bz.exe`，用于解压 zip/rar/7z 及生成 ZipCrypto 加密包）
   - 默认自动查找 `C:\Program Files\Bandizip\bz.exe`、`C:\Program Files (x86)\Bandizip\bz.exe` 与 PATH
   - 装在其他位置时，可在界面右上角点「设置 bz.exe」手动指定，或设置环境变量 `ZIPLOCK_BZ`
-- Python 3.10+（仅运行源码或自行构建时需要；`pyzipper` 用于 AES-256 打包）
+- Python 3.10+（仅运行源码或自行构建时需要，`pyzipper` 用于 AES-256 打包，`tkinterdnd2` 用于窗口拖放）
 
 ## 使用方式
 
@@ -35,8 +35,8 @@
 
 下载/构建 `dist\ZipLock.exe`，双击打开：
 
-1. 点击「添加文件」或「添加文件夹」，把要处理的压缩包加入列表
-2. 输入两次压缩密码（可点「显示」确认）
+1. 把压缩包或文件夹拖到窗口中，松开鼠标加入队列。还可以点击空白拖放区、「添加文件」或「添加文件夹」
+2. 在右侧输入两次压缩密码（可勾选「显示密码」确认）
 3. 选择加密方式与「验证后替换」/「另存到文件夹」
 4. 点击「开始处理」，观察文件列表状态与日志
 
@@ -87,7 +87,9 @@ python -m PyInstaller --noconfirm --clean --onefile --noconsole --name ZipLock z
 
 ```
 ZipLock/
-├── ziplock.py        # 完整源码（GUI + 核心处理 + CLI）
+├── ziplock.py        # 界面逻辑、核心处理与 CLI
+├── ziplock_ui.py     # 界面主题与拖放提示
+├── test_gui.py       # Windows 界面测试（python -m unittest -v test_gui）
 ├── requirements.txt  # Python 依赖
 ├── build.bat         # Windows 一键构建脚本
 └── LICENSE           # MIT 许可证
@@ -95,6 +97,7 @@ ZipLock/
 
 ## 常见问题
 
+- **无法拖入文件**：处理期间队列锁定，任务结束后可继续添加。请用普通权限启动 ZipLock。若日志提示拖放组件加载失败，源码版请在运行程序的 Python 环境中执行 `python -m pip install -r requirements.txt`，打包版请重新构建或使用新版 EXE。
 - **提示未找到 Bandizip**：安装 Bandizip 后点「设置 bz.exe」，或在环境变量 `ZIPLOCK_BZ` 中填写 `bz.exe` 的完整路径。
 - **某个文件报「源包校验失败」**：多半是文件尚未下载完成或已损坏，等下载完成后重新加入即可；程序不会破坏该文件。
 - **加密后的包用系统自带解压工具打不开**：Windows 资源管理器不支持带密码的 ZIP，请使用 Bandizip / 7-Zip / WinRAR 解压。

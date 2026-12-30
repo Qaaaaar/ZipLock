@@ -29,9 +29,11 @@ try:
     from tkinter import ttk, filedialog, messagebox
 except ImportError:
     tk = None
+else:
+    from ziplock_ui import BG, BLUE, GREEN, INK, LINE, MUTED, RED, TINT, WHITE, DropArea, Theme
 
 APP_NAME = "ZipLock"
-APP_TITLE = "ZipLock · 批量解压加密码重压工具"
+APP_TITLE = "ZipLock · 批量压缩包加密"
 VERSION = "1.0"
 SUPPORTED_EXT = (".zip", ".rar", ".7z")
 CHUNK = 8 * 1024 * 1024
@@ -422,7 +424,6 @@ class JobRunner(threading.Thread):
 
     def run(self):
         stats = {"done": 0, "skip": 0, "error": 0, "cancelled": 0}
-        self.events.put(("busy", True))
         self.events.put(("progress", 0, len(self.files)))
         self.events.put(("log", "开始处理，共 %d 个文件｜加密方式: %s｜密码长度: %d" % (
             len(self.files), "AES-256" if self.opts.enc_mode == "aes" else "ZipCrypto",
@@ -436,14 +437,20 @@ class JobRunner(threading.Thread):
             self.events.put(("log", "[%d/%d] %s" % (idx, len(self.files), os.path.basename(path))))
             log = lambda m: self.events.put(("log", "  " + m))
             do_neg = (not self.negative_done)
-            status, note = process_one(path, self.opts, idx, log, self.cancel, do_neg)
+            # 预检期间也可能收到取消请求，或遇到已移走、无权访问的文件。
+            try:
+                status, note = process_one(path, self.opts, idx, log, self.cancel, do_neg)
+            except Cancelled:
+                status, note = "cancelled", "已取消"
+            except (OSError, subprocess.SubprocessError) as exc:
+                status, note = "error", str(exc)
+                log("失败: " + note)
             if status == "done" and do_neg:
                 self.negative_done = True
             stats[status] += 1
             self.events.put(("status", path, status, note))
             self.events.put(("progress", idx, len(self.files)))
         self.events.put(("done", stats))
-        self.events.put(("busy", False))
 
 
 STATUS_TEXT = {
@@ -521,6 +528,7 @@ class ZipLockGUI:
         self.events = queue.Queue()
         self.runner = None
         self.files = []
+        self.path_items = {}
         self.item_paths = {}
         self.bz_path = find_bandizip()
         self._build_ui()
@@ -528,194 +536,288 @@ class ZipLockGUI:
 
     def _build_ui(self):
         root = self.root
+        self.theme = Theme(root)
+        p, font = self.theme.px, self.theme.font
         root.title(APP_TITLE)
-        root.geometry("1020x760")
-        root.minsize(900, 660)
-        root.configure(bg="#f4f6fa")
+        root.geometry("%dx%d" % (p(1080), min(p(760), root.winfo_screenheight()-90)))
+        root.minsize(p(900), p(660))
+        root.configure(bg=BG)
+        root.option_add("*Label.background", WHITE)
+        root.option_add("*Label.foreground", INK)
+        root.option_add("*Label.font", font(14))
+        root.option_add("*Frame.background", WHITE)
+        root.option_add("*Button.cursor", "hand2")
 
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure(".", font=("Microsoft YaHei UI", 9), background="#f4f6fa", foreground="#1f2937")
-        style.configure("Card.TFrame", background="#ffffff")
-        style.configure("Header.TFrame", background="#1e3a5f")
-        style.configure("TButton", padding=(10, 5), font=("Microsoft YaHei UI", 9))
-        style.configure("Primary.TButton", background="#2563eb", foreground="#ffffff",
-                        borderwidth=0, padding=(14, 7), font=("Microsoft YaHei UI", 10, "bold"))
-        style.map("Primary.TButton", background=[("active", "#1d4ed8"), ("disabled", "#93c5fd")])
-        style.configure("Danger.TButton", background="#dc2626", foreground="#ffffff",
-                        borderwidth=0, padding=(14, 7))
-        style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff",
-                        rowheight=26, font=("Microsoft YaHei UI", 9))
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"),
-                        background="#eef2f7", foreground="#374151")
-        style.configure("Horizontal.TProgressbar", background="#2563eb", troughcolor="#e5e7eb",
-                        thickness=10, borderwidth=0)
-        style.configure("TCheckbutton", background="#ffffff")
-        style.configure("TRadiobutton", background="#ffffff")
-        style.configure("TLabel", background="#ffffff")
-
-        # 顶栏
-        hdr = ttk.Frame(root, style="Header.TFrame", padding=(18, 12))
-        hdr.pack(fill="x")
-        tk.Label(hdr, text="  ZL  ", bg="#2563eb", fg="white",
-                 font=("Segoe UI", 14, "bold")).pack(side="left", padx=(0, 10))
-        title_box = tk.Frame(hdr, bg="#1e3a5f")
-        title_box.pack(side="left")
-        tk.Label(title_box, text="ZipLock  解压加密码重压工具", bg="#1e3a5f", fg="#ffffff",
-                 font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
-        tk.Label(title_box, text="批量解压 → 逐文件校验 → 加密码重压 → 校验后替换或另存",
-                 bg="#1e3a5f", fg="#bfdbfe", font=("Microsoft YaHei UI", 9)).pack(anchor="w")
-        self.bz_label = tk.Label(hdr, text="", bg="#1e3a5f", fg="#a7f3d0",
-                                 font=("Microsoft YaHei UI", 9))
-        self.bz_label.pack(side="right", anchor="e")
-
-        body = tk.Frame(root, bg="#f4f6fa", padx=14, pady=10)
-        body.pack(fill="both", expand=True)
-
-        # 文件列表卡片
-        card1 = ttk.Frame(body, style="Card.TFrame", padding=12)
-        card1.pack(fill="both", expand=False)
-        bar = tk.Frame(card1, bg="#ffffff")
-        bar.pack(fill="x", pady=(0, 8))
-        tk.Label(bar, text="待处理文件", bg="#ffffff", fg="#111827",
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
-        for text, cmd in (("添加文件", self.add_files), ("添加文件夹", self.add_folder),
-                          ("移除选中", self.remove_selected), ("清空", self.clear_files)):
-            ttk.Button(bar, text=text, command=cmd).pack(side="right", padx=3)
-        tk.Label(bar, text="支持 .zip / .rar / .7z", bg="#ffffff", fg="#6b7280").pack(side="right", padx=10)
-
-        tree_frame = tk.Frame(card1, bg="#ffffff")
-        tree_frame.pack(fill="both")
-        self.tree = ttk.Treeview(tree_frame, columns=("name", "size", "status", "note"),
-                                 show="headings", height=9, selectmode="extended")
-        for col, txt, w in (("name", "文件名", 480), ("size", "大小", 90),
-                            ("status", "状态", 90), ("note", "说明", 250)):
-            self.tree.heading(col, text=txt)
-            self.tree.column(col, width=w, anchor="w", stretch=(col == "name"))
-        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-        self.tree.tag_configure("done", foreground="#15803d")
-        self.tree.tag_configure("error", foreground="#b91c1c")
-        self.tree.tag_configure("skip", foreground="#b45309")
-        self.tree.tag_configure("处理中", foreground="#1d4ed8")
-        self.tree.bind("<Delete>", lambda e: self.remove_selected())
-
-        # 参数设置卡片
-        card2 = ttk.Frame(body, style="Card.TFrame", padding=12)
-        card2.pack(fill="x", pady=10)
-        tk.Label(card2, text="密码与选项", bg="#ffffff", fg="#111827",
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
-
-        row1 = tk.Frame(card2, bg="#ffffff")
-        row1.pack(fill="x", pady=3)
-        tk.Label(row1, text="压缩密码：", bg="#ffffff", width=10, anchor="e").pack(side="left")
-        self.pwd_var = tk.StringVar()
-        self.pwd_entry = ttk.Entry(row1, textvariable=self.pwd_var, show="●", width=30)
-        self.pwd_entry.pack(side="left", padx=4)
-        self.show_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row1, text="显示", variable=self.show_var,
-                        command=self._toggle_pwd).pack(side="left", padx=6)
-        tk.Label(row1, text="确认密码：", bg="#ffffff").pack(side="left", padx=(18, 0))
-        self.pwd2_var = tk.StringVar()
-        self.pwd2_entry = ttk.Entry(row1, textvariable=self.pwd2_var, show="●", width=30)
-        self.pwd2_entry.pack(side="left", padx=4)
-
-        row2 = tk.Frame(card2, bg="#ffffff")
-        row2.pack(fill="x", pady=3)
-        tk.Label(row2, text="加密方式：", bg="#ffffff", width=10, anchor="e").pack(side="left")
-        self.enc_var = tk.StringVar(value="zipcrypto")
-        ttk.Radiobutton(row2, text="ZipCrypto（兼容所有解压软件）", variable=self.enc_var,
-                        value="zipcrypto").pack(side="left")
-        ttk.Radiobutton(row2, text="AES-256（强加密，需 Bandizip/7-Zip/WinRAR）",
-                        variable=self.enc_var, value="aes").pack(side="left", padx=14)
-        tk.Label(row2, text="原文件处理：", bg="#ffffff").pack(side="left", padx=(10, 0))
-        self.mode_var = tk.IntVar(value=1)
-        ttk.Radiobutton(row2, text="验证后替换", variable=self.mode_var,
-                        value=1, command=self._toggle_mode).pack(side="left")
-        ttk.Radiobutton(row2, text="另存到文件夹", variable=self.mode_var,
-                        value=0, command=self._toggle_mode).pack(side="left", padx=6)
-
-        row3 = tk.Frame(card2, bg="#ffffff")
-        row3.pack(fill="x", pady=3)
-        tk.Label(row3, text="输出文件夹：", bg="#ffffff", width=10, anchor="e").pack(side="left")
-        self.out_var = tk.StringVar()
-        self.out_entry = ttk.Entry(row3, textvariable=self.out_var, width=68, state="disabled")
-        self.out_entry.pack(side="left", padx=4, fill="x", expand=True)
-        self.out_btn = ttk.Button(row3, text="浏览...", command=self.pick_out, state="disabled")
-        self.out_btn.pack(side="left", padx=4)
-
-        row4 = tk.Frame(card2, bg="#ffffff")
-        row4.pack(fill="x", pady=3)
-        self.store_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row4, text="仅存储不二次压缩（图片/视频最快、体积不变）",
-                        variable=self.store_var).pack(side="left")
-        self.enc_src_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row4, text="允许处理已加密包（更换密码）",
-                        variable=self.enc_src_var).pack(side="left", padx=14)
-        tk.Label(row4, text="源密码：", bg="#ffffff").pack(side="left", padx=(6, 0))
-        self.src_pwd_var = tk.StringVar()
-        self.src_pwd_entry = ttk.Entry(row4, textvariable=self.src_pwd_var, show="●",
-                                       width=20, state="disabled")
-        self.src_pwd_entry.pack(side="left", padx=3)
-        self.enc_src_var.trace_add("write", lambda *a: self.src_pwd_entry.configure(
-            state="normal" if self.enc_src_var.get() else "disabled"))
-        self.overwrite_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row4, text="另存时覆盖同名文件", variable=self.overwrite_var).pack(side="left", padx=14)
-
-        # 执行与日志卡片
-        card3 = ttk.Frame(body, style="Card.TFrame", padding=12)
-        card3.pack(fill="both", expand=True)
-        act = tk.Frame(card3, bg="#ffffff")
-        act.pack(fill="x")
-        self.start_btn = ttk.Button(act, text="开始处理", style="Primary.TButton", command=self.start)
-        self.start_btn.pack(side="left")
-        self.cancel_btn = ttk.Button(act, text="取消", style="Danger.TButton",
-                                     command=self.cancel, state="disabled")
-        self.cancel_btn.pack(side="left", padx=8)
-        ttk.Button(act, text="清空日志", command=lambda: self.log_text.delete("1.0", "end")).pack(side="right", padx=4)
-        ttk.Button(act, text="保存日志", command=self.save_log).pack(side="right", padx=4)
-        ttk.Button(act, text="设置 bz.exe", command=self.pick_bz).pack(side="right", padx=4)
-        self.status_var = tk.StringVar(value="就绪")
-        tk.Label(act, textvariable=self.status_var, bg="#ffffff", fg="#4b5563").pack(side="right", padx=14)
-        self.prog = ttk.Progressbar(card3, mode="determinate", maximum=1)
-        self.prog.pack(fill="x", pady=8)
-        self.log_text = tk.Text(card3, height=10, bg="#f9fafb", fg="#374151",
-                                font=("Consolas", 9), wrap="none", relief="solid", bd=1)
-        lsb = ttk.Scrollbar(card3, orient="vertical", command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=lsb.set)
-        self.log_text.pack(side="left", fill="both", expand=True)
-        lsb.pack(side="right", fill="y")
-        self.log_text.tag_configure("err", foreground="#b91c1c")
-        self.log_text.tag_configure("ok", foreground="#15803d")
-
+        self.window = tk.Frame(root, bg=BG)
+        self.window.pack(fill="both", expand=True)
+        header = tk.Frame(self.window, padx=p(24), pady=p(12))
+        header.pack(fill="x")
+        brand = ttk.Frame(header, style="Brand.TFrame", padding=p(9))
+        brand.pack(side="left")
+        tk.Label(brand, text="\ue72e", font=font(21, family="Segoe MDL2 Assets"),
+                 bg=BLUE, fg=WHITE, padx=0, pady=0).pack()
+        tk.Label(header, text=APP_NAME, font=font(23, True, "Segoe UI")).pack(side="left", padx=p(10))
+        tk.Frame(header, width=1, height=p(20), bg=LINE).pack(side="left", padx=(p(4), p(14)))
+        tk.Label(header, text="批量压缩包加密", fg=MUTED).pack(side="left")
+        ttk.Button(header, text="设置 bz.exe", style="Outline.TButton",
+                   command=self.pick_bz).pack(side="right")
+        self.bz_label = tk.Label(header, font=font(13))
+        self.bz_label.pack(side="right", padx=p(16))
         self._refresh_bz()
-        self._log("提示：只有在新压缩包通过完整密码解密与 CRC 校验后，才会替换原文件。")
+        tk.Frame(self.window, bg=LINE, height=1).pack(fill="x")
+
+        footer = tk.Frame(self.window, padx=p(24), pady=p(14))
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(self.window, bg=LINE, height=1).pack(side="bottom", fill="x")
+        self.start_btn = ttk.Button(footer, text="开始处理", style="Primary.TButton",
+                                    command=self.start, width=13)
+        self.start_btn.pack(side="right", padx=(p(16), 0))
+        self.cancel_btn = ttk.Button(footer, text="取消", style="Cancel.TButton",
+                                     command=self.cancel, state="disabled")
+        self.cancel_btn.pack(side="right", padx=(p(24), 0))
+        self.status_var = tk.StringVar(value="就绪，等待添加文件")
+        self.progress_var = tk.StringVar(value="0%")
+        tk.Label(footer, textvariable=self.progress_var, fg=BLUE, font=font(13, True)).pack(anchor="e")
+        tk.Label(footer, textvariable=self.status_var, font=font(13)).place(x=0, y=0)
+        self.prog = ttk.Progressbar(footer, mode="determinate", maximum=1)
+        self.prog.pack(fill="x", pady=(p(9), 0))
+
+        body = tk.Frame(self.window, bg=BG, padx=p(20), pady=p(16))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(1, minsize=p(348))
+        body.rowconfigure(0, weight=3, uniform="panels")
+        body.rowconfigure(1, weight=1, uniform="panels")
+        files = ttk.Frame(body, style="Card.TFrame", padding=p(18))
+        files.grid(row=0, column=0, sticky="nsew", pady=(0, p(14)))
+        logs = ttk.Frame(body, style="Card.TFrame", padding=(p(18), p(12)))
+        logs.grid(row=1, column=0, sticky="nsew")
+        panel = tk.Frame(body, bg=BG)
+        panel.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(p(16), 0))
+        settings = ttk.Frame(panel, style="Card.TFrame", padding=(p(20), p(12)))
+        settings.place(relwidth=1, relheight=1)
+        self._build_queue(files)
+        self._build_log(logs)
+        self._build_settings(settings)
+        self._enable_drop()
+        self._log("新压缩包通过密码和 CRC 校验后，才会替换原文件。")
+
+    def _build_queue(self, parent):
+        p, font = self.theme.px, self.theme.font
+        bar = tk.Frame(parent)
+        bar.pack(fill="x", pady=(0, p(15)))
+        self.theme.heading(bar, "\ue8fd", "文件队列")
+        badge = ttk.Frame(bar, style="Badge.TFrame", padding=(p(8), p(1)))
+        badge.pack(side="left", padx=p(8))
+        self.count_label = tk.Label(badge, text="0", bg=TINT, fg=BLUE, font=font(13, True))
+        self.count_label.pack()
+        self.folder_btn = ttk.Button(bar, text="添加文件夹", style="Outline.TButton", command=self.add_folder)
+        self.folder_btn.pack(side="right")
+        self.add_btn = ttk.Button(bar, text="＋ 添加文件", style="Add.TButton", command=self.add_files)
+        self.add_btn.pack(side="right", padx=p(9))
+
+        content = tk.Frame(parent, width=1, height=1)
+        content.pack(fill="both", expand=True)
+        listing = tk.Frame(content)
+        listing.place(relwidth=1, relheight=1)
+        actions = tk.Frame(listing)
+        actions.pack(side="bottom", fill="x", pady=(p(6), 0))
+        self.queue_hint = tk.Label(actions, fg=MUTED, font=font(13))
+        self.queue_hint.pack(side="left")
+        self.clear_btn = ttk.Button(actions, text="清空", style="Quiet.TButton", command=self.clear_files)
+        self.clear_btn.pack(side="right")
+        self.remove_btn = ttk.Button(actions, text="移除选中", style="Quiet.TButton", command=self.remove_selected)
+        self.remove_btn.pack(side="right")
+        self.tree = ttk.Treeview(listing, columns=("name", "size", "status", "note"),
+                                 show="headings", selectmode="extended")
+        for col, txt, width in (("name", "文件名", 195), ("size", "大小", 85),
+                                ("status", "状态", 76), ("note", "说明", 105)):
+            self.tree.heading(col, text=txt, anchor="w")
+            self.tree.column(col, width=p(width), minwidth=p(64), anchor="w", stretch=col in ("name", "note"))
+        vsb = ttk.Scrollbar(listing, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        self.tree.pack(fill="both", expand=True)
+        for tag, color in (("done", GREEN), ("error", RED), ("skip", "#a8610c"), ("处理中", BLUE)):
+            self.tree.tag_configure(tag, foreground=color)
+        self.tree.bind("<Delete>", lambda e: self.remove_selected())
+        self.drop_area = DropArea(content, self.theme, self.add_files)
+        self.drop_area.place(relwidth=1, relheight=1)
+
+    def _build_log(self, parent):
+        p, font = self.theme.px, self.theme.font
+        bar = tk.Frame(parent)
+        bar.pack(fill="x", pady=(0, p(8)))
+        self.theme.heading(bar, "\ue756", "运行日志")
+        ttk.Button(bar, text="保存日志", style="Quiet.TButton", command=self.save_log).pack(side="right")
+        ttk.Button(bar, text="清空", style="Quiet.TButton",
+                   command=lambda: self.log_text.delete("1.0", "end")).pack(side="right")
+        tk.Frame(parent, bg=LINE, height=1).pack(fill="x", pady=(0, p(8)))
+        self.log_text = tk.Text(parent, height=2, width=1, fg="#455571", font=font(13),
+                                wrap="char", relief="flat", bd=0, spacing3=p(5))
+        lsb = ttk.Scrollbar(parent, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=lsb.set)
+        lsb.pack(side="right", fill="y")
+        self.log_text.pack(fill="both", expand=True)
+        self.log_text.tag_configure("time", foreground="#8393ab")
+        self.log_text.tag_configure("err", foreground=RED)
+        self.log_text.tag_configure("ok", foreground=GREEN)
+
+    def _build_settings(self, parent):
+        p, font = self.theme.px, self.theme.font
+        bar = tk.Frame(parent)
+        bar.pack(fill="x", pady=(p(3), p(7)))
+        self.theme.heading(bar, "\ue9e9", "加密设置")
+        self.show_var = tk.BooleanVar()
+        ttk.Checkbutton(bar, text="显示密码", variable=self.show_var, command=self._toggle_pwd).pack(side="right")
+        self.pwd_var, self.pwd2_var = tk.StringVar(), tk.StringVar()
+        self.src_pwd_var, self.out_var = tk.StringVar(), tk.StringVar()
+        self.enc_var = tk.StringVar(value="zipcrypto")
+        self.mode_var = tk.IntVar(value=1)
+        self.store_var = tk.BooleanVar(value=True)
+        self.enc_src_var, self.overwrite_var = tk.BooleanVar(), tk.BooleanVar()
+
+        def choices(title, var, options, command):
+            group = tk.Frame(parent)
+            group.pack(fill="x", expand=True, pady=p(2))
+            tk.Label(group, text=title, font=font(14, True)).pack(anchor="w", pady=(0, p(4)))
+            row = tk.Frame(group)
+            row.pack(fill="x")
+            row.columnconfigure((0, 1), weight=1, uniform="half")
+            for i, (value, text) in enumerate(options):
+                ttk.Radiobutton(row, text=text, variable=var, value=value, style="Choice.TRadiobutton",
+                                command=command).grid(row=0, column=i, sticky="ew", padx=(p(8*i), 0))
+            return group
+
+        labels = []
+        def password(title, variable):
+            row = tk.Frame(parent)
+            row.pack(fill="x", expand=True, pady=p(3))
+            label = tk.Label(row, text=title, font=font(14, True))
+            label.pack(anchor="w", pady=(0, p(4)), padx=(0, p(10)))
+            labels.append(label)
+            entry = ttk.Entry(row, textvariable=variable, show="●", style="Field.TEntry", width=1)
+            entry.pack(fill="x", expand=True)
+            return entry
+
+        self.pwd_entry = password("压缩密码", self.pwd_var)
+        self.pwd2_entry = password("确认密码", self.pwd2_var)
+        def resize(event):
+            side = "left" if event.height < p(560) else "top"
+            for label in labels:
+                label.pack_configure(side=side)
+        parent.bind("<Configure>", resize)
+
+        enc = choices("加密方式", self.enc_var, [("zipcrypto", "ZipCrypto"), ("aes", "AES-256")], self._toggle_enc)
+        self.enc_hint = tk.Label(enc, fg=MUTED, font=font(12))
+        self.enc_hint.pack(anchor="w", pady=(p(3), 0))
+        self._toggle_enc()
+
+        output = choices("输出方式", self.mode_var, [(1, "验证后替换"), (0, "另存到文件夹")], self._toggle_mode)
+        self.replace_hint = tk.Label(output, text="校验通过后将覆盖原文件。", fg=MUTED, font=font(12))
+        self.copy_options = tk.Frame(output)
+        row = tk.Frame(self.copy_options)
+        row.pack(fill="x", pady=(0, p(6)))
+        self.out_btn = ttk.Button(row, text="浏览", style="Outline.TButton", command=self.pick_out)
+        self.out_btn.pack(side="right", padx=(p(6), 0))
+        self.out_entry = ttk.Entry(row, textvariable=self.out_var, style="Field.TEntry", width=1)
+        self.out_entry.pack(fill="x", expand=True)
+        ttk.Checkbutton(self.copy_options, text="另存时覆盖同名文件", variable=self.overwrite_var).pack(anchor="w")
+
+        self.extra = tk.Frame(parent)
+        self.extra.pack(fill="x", expand=True, pady=(p(5), 0))
+        tk.Frame(self.extra, height=1, bg=LINE).pack(fill="x", pady=(0, p(7)))
+        ttk.Checkbutton(self.extra, text="仅存储，不二次压缩", variable=self.store_var).pack(anchor="w")
+        ttk.Checkbutton(self.extra, text="允许处理已加密包", variable=self.enc_src_var,
+                        command=self._toggle_source).pack(anchor="w", pady=(p(6), 0))
+        self.source_row = tk.Frame(self.extra)
+        tk.Label(self.source_row, text="源密码").pack(side="left", padx=(0, p(8)))
+        self.src_pwd_entry = ttk.Entry(self.source_row, textvariable=self.src_pwd_var, show="●",
+                                       style="Field.TEntry", width=1)
+        self.src_pwd_entry.pack(fill="x", expand=True)
+        self._toggle_mode()
 
     def _refresh_bz(self):
-        txt = ("Bandizip: " + self.bz_path) if self.bz_path else "未找到 Bandizip：请点“设置 bz.exe”指定"
-        self.bz_label.configure(text=txt, fg="#a7f3d0" if self.bz_path else "#fecaca")
+        if self.bz_path:
+            self.bz_label.configure(text="●  Bandizip 已连接", fg=GREEN)
+        else:
+            self.bz_label.configure(text="●  未找到 Bandizip", fg="#aa6408")
 
     def _toggle_pwd(self):
-        show = "" if self.show_var.get() else "●"
-        self.pwd_entry.configure(show=show)
-        self.pwd2_entry.configure(show=show)
+        for entry in (self.pwd_entry, self.pwd2_entry, self.src_pwd_entry):
+            entry.configure(show="" if self.show_var.get() else "●")
+
+    def _toggle_enc(self):
+        self.enc_hint.configure(text="兼容性较好，安全性较低。" if self.enc_var.get() == "zipcrypto"
+                                else "强加密，需使用支持 AES 的解压软件。")
 
     def _toggle_mode(self):
-        on = self.mode_var.get() == 0
-        self.out_entry.configure(state="normal" if on else "disabled")
-        self.out_btn.configure(state="normal" if on else "disabled")
+        self.replace_hint.pack_forget()
+        self.copy_options.pack_forget()
+        current = self.replace_hint if self.mode_var.get() else self.copy_options
+        current.pack(anchor="w", fill="x" if not self.mode_var.get() else "none",
+                     pady=(self.theme.px(5), 0))
+
+    def _toggle_source(self):
+        if self.enc_src_var.get():
+            self.source_row.pack(fill="x", pady=(self.theme.px(7), 0))
+        else:
+            self.source_row.pack_forget()
+
+    def _enable_drop(self):
+        try:
+            from tkinterdnd2 import DND_FILES, TkinterDnD
+            TkinterDnD.require(self.root)
+            self.window.drop_target_register(DND_FILES)
+            self.window.dnd_bind("<<DropEnter>>", self._drag_enter)
+            self.window.dnd_bind("<<DropPosition>>", self._drag_action)
+            self.window.dnd_bind("<<DropLeave>>", self._drag_leave)
+            self.window.dnd_bind("<<Drop>>", self._drop)
+        except (ImportError, RuntimeError, tk.TclError, OSError) as exc:
+            self._log(f"拖放组件加载失败，请用按钮添加文件。{exc}")
+        else:
+            self.drop_area.enabled = True
+            self.queue_hint.configure(text="可继续拖入文件或文件夹")
+
+    def _drag_action(self, event):
+        return "refuse_drop" if self.runner else "copy"
+
+    def _drag_enter(self, event):
+        if not self.runner:
+            self.drop_area.dragging = True
+            self.drop_area.place(relwidth=1, relheight=1)
+            self.drop_area.draw()
+        return self._drag_action(event)
+
+    def _drag_leave(self, event):
+        self.drop_area.dragging = False
+        self._refresh_queue()
+
+    def _drop(self, event):
+        self._drag_leave(event)
+        if self.runner:
+            return "refuse_drop"
+        try:
+            paths = self.root.tk.splitlist(event.data)
+        except (ValueError, tk.TclError):
+            self._log("无法识别拖入的路径，请用按钮添加文件。")
+            return "refuse_drop"
+        self._add_paths(paths)
+        return "copy"
+
+    def _refresh_queue(self):
+        self.count_label.configure(text=str(len(self.files)))
+        if self.files:
+            self.drop_area.place_forget()
+        else:
+            self.drop_area.place(relwidth=1, relheight=1)
+            self.drop_area.draw()
 
     def _log(self, msg):
-        self.log_text.insert("end", "[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
+        self.log_text.insert("end", time.strftime("%H:%M:%S  "), "time")
         tag = "err" if ("失败" in msg or "错误" in msg or "未找到" in msg) else (
             "ok" if "完成:" in msg or "校验通过" in msg else None)
-        if tag:
-            self.log_text.tag_add(tag, "end-2l", "end-1c")
+        self.log_text.insert("end", msg + "\n", tag or "")
         self.log_text.see("end")
 
     def add_files(self):
@@ -730,6 +832,8 @@ class ZipLockGUI:
             self._add_paths([d])
 
     def _add_paths(self, paths):
+        if self.runner or not paths:
+            return
         added = 0
         for p in paths:
             if os.path.isdir(p):
@@ -742,35 +846,57 @@ class ZipLockGUI:
                 added += self._add_one(p)
             elif os.path.isfile(p):
                 self._log("不支持的格式: " + os.path.basename(p))
-        self.status_var.set("共 %d 个待处理文件（新增 %d）" % (len(self.files), added))
+            else:
+                self._log("无法访问路径: " + p)
+        self._refresh_queue()
+        if added:
+            self._reset_progress("共 %d 个文件，新增 %d 个" % (len(self.files), added))
+        else:
+            self.status_var.set("未新增文件，请检查文件格式或是否已在队列中")
 
     def _add_one(self, p):
         ap = os.path.abspath(p)
-        if ap in self.files:
+        key = os.path.normcase(ap)
+        if key in self.path_items:
+            return 0
+        try:
+            size = human_size(os.path.getsize(ap))
+        except OSError as exc:
+            self._log(f"无法读取文件: {exc}")
             return 0
         self.files.append(ap)
-        item = self.tree.insert("", "end", values=(os.path.basename(ap), human_size(os.path.getsize(ap)),
+        item = self.tree.insert("", "end", values=(os.path.basename(ap), size,
                                                    "等待", ""), tags=("等待",))
         self.item_paths[item] = ap
+        self.path_items[key] = item
         return 1
 
     def remove_selected(self):
         items = self.tree.selection()
-        if not items:
+        if not items or self.runner:
             return
-        paths = set(self.item_paths.get(i) for i in items)
+        paths = {self.item_paths[i] for i in items}
         self.files = [f for f in self.files if f not in paths]
         for i in items:
-            self.item_paths.pop(i, None)
+            del self.path_items[os.path.normcase(self.item_paths.pop(i))]
             self.tree.delete(i)
-        self.status_var.set("共 %d 个待处理文件" % len(self.files))
+        self._refresh_queue()
+        self._reset_progress("共 %d 个文件" % len(self.files))
 
     def clear_files(self):
+        if self.runner:
+            return
         self.files.clear()
+        self.path_items.clear()
         self.item_paths.clear()
-        for i in self.tree.get_children():
-            self.tree.delete(i)
-        self.status_var.set("已清空列表")
+        self.tree.delete(*self.tree.get_children())
+        self._refresh_queue()
+        self._reset_progress("已清空列表")
+
+    def _reset_progress(self, message):
+        self.prog.configure(value=0)
+        self.progress_var.set("0%")
+        self.status_var.set(message)
 
     def pick_out(self):
         d = filedialog.askdirectory(title="选择加密文件输出文件夹")
@@ -809,7 +935,7 @@ class ZipLockGUI:
             return
         for c in self.tree.get_children():
             self.tree.item(c, values=(self.tree.item(c, "values")[0],
-                                      self.tree.item(c, "values")[1], "等待", ""))
+                                      self.tree.item(c, "values")[1], "等待", ""), tags=("等待",))
         opts = JobOptions(
             password=pwd, enc_mode=self.enc_var.get(),
             replace_original=(self.mode_var.get() == 1),
@@ -820,10 +946,16 @@ class ZipLockGUI:
             bz_path=self.bz_path,
         )
         self.runner = JobRunner(self.files, opts, self.events)
+        self._set_busy(True)
         self.runner.start()
-        self.start_btn.configure(state="disabled")
-        self.cancel_btn.configure(state="normal")
-        self.status_var.set("处理中...")
+        self._reset_progress("处理中…")
+
+    def _set_busy(self, busy):
+        for btn in (self.start_btn, self.add_btn, self.folder_btn, self.remove_btn, self.clear_btn):
+            btn.configure(state="disabled" if busy else "normal")
+        self.cancel_btn.configure(state="normal" if busy else "disabled")
+        if not busy:
+            self.runner = None
 
     def cancel(self):
         if self.runner:
@@ -840,19 +972,17 @@ class ZipLockGUI:
                     self._log(ev[1])
                 elif kind == "status":
                     _, path, status, note = ev
-                    for i, p in list(self.item_paths.items()):
-                        if p == path:
-                            vals = self.tree.item(i, "values")
-                            self.tree.item(i, values=(vals[0], vals[1], STATUS_TEXT.get(status, status), note),
-                                           tags=(status if status in ("done", "error", "skip", "处理中") else "",))
-                            break
+                    item = self.path_items[os.path.normcase(path)]
+                    self.tree.set(item, "status", STATUS_TEXT.get(status, status))
+                    self.tree.set(item, "note", note)
+                    self.tree.item(item, tags=(status,))
+                    self.tree.see(item)
                 elif kind == "progress":
                     cur, total = ev[1], ev[2]
                     self.prog.configure(maximum=max(total, 1), value=cur)
-                elif kind == "busy":
-                    self.start_btn.configure(state="normal" if not ev[1] else "disabled")
-                    self.cancel_btn.configure(state="normal" if ev[1] else "disabled")
+                    self.progress_var.set("%d%%" % (100 * cur // max(total, 1)))
                 elif kind == "done":
+                    self._set_busy(False)
                     s = ev[1]
                     msg = "结束：成功 %d / 跳过 %d / 失败 %d / 取消 %d" % (
                         s["done"], s["skip"], s["error"], s["cancelled"])
