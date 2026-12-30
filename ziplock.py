@@ -4,7 +4,7 @@ ZipLock — 批量解压、添加密码、重新压缩工具
 
 流程：解压源压缩包 -> 逐文件核对(名称/大小/CRC32) -> 用密码重新压缩
       -> 新包结构校验 + 密码完整性校验 -> 替换原文件 / 另存到指定目录
-支持 zip / rar / 7z 源包（由 Bandizip 命令行解压），输出标准加密 ZIP。
+支持 zip / rar / 7z 源包，可选 Bandizip、7-Zip 或 WinRAR，输出加密 ZIP。
 """
 import os
 import sys
@@ -17,7 +17,9 @@ import zipfile
 import threading
 import subprocess
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from archivers import (BANDIZIP, WINRAR, discover_tools, read_command, read_error,
+                       resolve_tool, tool_name, zip_command)
 
 try:
     import pyzipper
@@ -33,8 +35,8 @@ else:
     from ziplock_ui import BG, BLUE, GREEN, INK, LINE, MUTED, RED, TINT, WHITE, DropArea, Theme
 
 APP_NAME = "ZipLock"
-APP_TITLE = "ZipLock · 批量压缩包加密"
-VERSION = "1.0"
+VERSION = "1.2.0"
+APP_TITLE = f"ZipLock v{VERSION} · 批量压缩包加密"
 SUPPORTED_EXT = (".zip", ".rar", ".7z")
 CHUNK = 8 * 1024 * 1024
 CMD_LIMIT = 22000  # Windows 命令行长度保护，超出则分批追加
@@ -43,18 +45,7 @@ CMD_LIMIT = 22000  # Windows 命令行长度保护，超出则分批追加
 # ---------------------------------------------------------------- 基础工具
 
 def find_bandizip():
-    candidates = [
-        os.environ.get("ZIPLOCK_BZ", ""),
-        r"C:\Program Files\Bandizip\bz.exe",
-        r"C:\Program Files (x86)\Bandizip\bz.exe",
-    ]
-    found = shutil.which("bz.exe")
-    if found:
-        candidates.append(found)
-    for p in candidates:
-        if p and os.path.isfile(p):
-            return p
-    return ""
+    return next((p for p in discover_tools() if tool_name(p) == BANDIZIP), "")
 
 
 def decode_out(raw):
@@ -67,11 +58,16 @@ def decode_out(raw):
 
 
 def run_cmd(cmd, cwd=None, timeout=7200):
-    """执行命令；stdin 置空，避免密码错误时 bz.exe 挂起等待输入。"""
-    p = subprocess.run(
-        cmd, cwd=cwd, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout
-    )
+    """执行命令，禁止交互式输入和弹出控制台。"""
+    try:
+        p = subprocess.run(
+            cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    except subprocess.TimeoutExpired:
+        # TimeoutExpired 的默认消息会包含完整命令行（包括密码）。
+        raise TimeoutError("压缩软件操作超时") from None
     return p.returncode, decode_out(p.stdout)
 
 
@@ -93,9 +89,33 @@ def crc32_file(path):
     return c & 0xFFFFFFFF
 
 
+def zip_extra(extra, field_id):
+    """按字段长度查找 ZIP 扩展信息。不同压缩软件的字段顺序不同。"""
+    offset = 0
+    while offset + 4 <= len(extra):
+        size = int.from_bytes(extra[offset + 2:offset + 4], "little")
+        end = offset + 4 + size
+        if end > len(extra):
+            raise ValueError("ZIP 扩展字段不完整")
+        if int.from_bytes(extra[offset:offset + 2], "little") == field_id:
+            return extra[offset + 4:end]
+        offset = end
+    return b""
+
+
+def zip_entry_name(info):
+    """旧版 zipfile 不读取 Bandizip、WinRAR 写入的 Unicode Path 字段。"""
+    if sys.version_info < (3, 13) and not (info.flag_bits & 0x800):
+        data = zip_extra(info.extra, 0x7075)
+        if len(data) > 5 and data[0] == 1:
+            if zlib.crc32(info.orig_filename.encode("cp437")) == int.from_bytes(data[1:5], "little"):
+                return data[5:].decode("utf-8")
+    return info.filename
+
+
 def list_zip_entries(path):
     with zipfile.ZipFile(path) as z:
-        return [(i.filename, i.file_size, i.CRC, i.flag_bits, i.extra) for i in z.infolist()]
+        return [(zip_entry_name(i), i.file_size, i.CRC, i.flag_bits, i.extra) for i in z.infolist()]
 
 
 def cleanup_dir(d):
@@ -132,40 +152,60 @@ class JobOptions:
     allow_encrypted_source: bool = False
     source_password: str = ""
     overwrite_existing: bool = False
-    bz_path: str = ""
+    tool_path: str = ""
     verify_wrong_password: bool = True   # 首个成功包做错误密码反例校验
+    bz_path: str = ""                   # 兼容旧版 JobOptions(bz_path=...)
+
+    def __post_init__(self):
+        if not self.tool_path:
+            self.tool_path = self.bz_path
 
 
 # ---------------------------------------------------------------- 核心处理
 
-def extract_archive(bz, src, ex_dir, pwd, log):
+def check_source(tool, src, pwd, allow_encrypted):
+    """测试源包。返回 None 表示可继续，否则返回队列状态和说明。"""
+    rc, out = run_cmd(read_command(tool, src, pwd))
+    error = read_error(tool, rc, out)
+    if error == "password":
+        if not allow_encrypted:
+            return "skip", "源包已加密，请勾选“允许处理已加密包”并填写源密码"
+        return "error", "源密码错误或缺失，请检查源密码"
+    if error:
+        if tool_name(tool) == WINRAR and src.lower().endswith(".7z"):
+            if rc == 6:
+                return "error", "WinRAR 无法打开 7Z，请检查文件和 WinRAR 目录下的 7zxa.dll"
+            if rc == 3 and not allow_encrypted:
+                return "skip", "7Z 可能已加密或校验失败，请检查源密码和文件完整性"
+        return "error", f"{tool_name(tool)} 源包校验失败（代码 {rc}），请检查文件完整性和源密码"
+    return None
+
+
+def extract_archive(tool, src, ex_dir, pwd, log):
     """解压到 ex_dir，返回 True/False 及错误说明。"""
     os.makedirs(ex_dir, exist_ok=True)
-    if bz:
-        cmd = [bz, "x", "-y", "-o:" + ex_dir]
-        if pwd:
-            cmd.append("-p:" + pwd)
-        cmd.append(src)
-        rc, out = run_cmd(cmd)
-        if rc != 0:
-            return False, "解压失败（压缩包损坏、未下载完成或密码错误）: " + out.strip()[-240:]
+    if tool:
+        rc, out = run_cmd(read_command(tool, src, pwd, ex_dir))
+        error = read_error(tool, rc, out, testing=False)
+        if error == "password":
+            return False, "解压失败，请检查源密码"
+        if error:
+            return False, f"{tool_name(tool)} 解压失败（代码 {rc}），请检查压缩包、源密码和磁盘空间"
         return True, ""
-    # 无 Bandizip 时仅支持未加密的标准 ZIP
+    # 没有外部软件时，仍可使用 Python 读取标准 ZIP。
     if not src.lower().endswith(".zip"):
-        return False, "未找到 Bandizip(bz.exe)，无法解压 rar/7z；请在界面中指定 bz.exe 路径"
+        return False, "请先选择压缩软件"
     try:
         with zipfile.ZipFile(src) as z:
             infos = z.infolist()
             if any(i.flag_bits & 1 for i in infos) and not pwd:
-                return False, "源文件已加密，需要 Bandizip 或填写源密码"
+                return False, "源文件已加密，请填写源密码"
             if any(i.flag_bits & 1 for i in infos):
                 z.setpassword(pwd.encode("utf-8"))
             for i in infos:
                 if i.is_dir():
                     continue
-                target = os.path.join(ex_dir, os.path.basename(i.filename))
-                with z.open(i) as f, open(target, "wb") as w:
-                    shutil.copyfileobj(f, w, CHUNK)
+                z.extract(i, ex_dir)
         return True, ""
     except Exception as e:
         return False, "解压失败: %r" % (e,)
@@ -185,23 +225,30 @@ def verify_extracted(ex_dir, entries, log):
     """对照源 ZIP 条目的文件名/大小/CRC32 验证解压完整性。"""
     files = [e for e in entries if not e[0].endswith("/")]
     for item in files:
-        name, size, crc, _, extra = item[:5]
+        name, size, crc, flags, extra = item[:5]
         p = os.path.join(ex_dir, *name.replace("\\", "/").split("/"))
         if not os.path.isfile(p):
             raise RuntimeError("解压缺失文件: " + name)
         if os.path.getsize(p) != size:
             raise RuntimeError("解压文件大小不符: " + name)
-        # WinZip AES 条目 CRC 字段按规范置 0（完整密码解密测试已校验内容）
-        if crc != 0 or not extra.startswith(b"\x01\x99"):
-            if crc32_file(p) != crc:
-                raise RuntimeError("解压文件 CRC 不符: " + name)
+        # 7-Zip 写入的 AE-2 字段可能在时间戳之后。只有 AE-2 允许省略 CRC。
+        aes = zip_extra(extra, 0x9901)
+        omitted_crc = flags & 1 and crc == 0 and len(aes) == 7 and aes[:4] == b"\x02\x00AE"
+        if not omitted_crc and crc32_file(p) != crc:
+            raise RuntimeError("解压文件 CRC 不符: " + name)
     actual = collect_files(ex_dir)
     if len(actual) != len(files):
         raise RuntimeError("解压文件数 %d != 源包条目数 %d" % (len(actual), len(files)))
 
 
-def create_zip_crypto(bz, out_path, ex_dir, names, opts, log):
-    """用 Bandizip 生成 ZipCrypto 加密 ZIP（超长文件列表自动分批追加）。"""
+def create_zip_crypto(tool, out_path, ex_dir, names, opts, log):
+    """用当前软件生成 ZipCrypto 加密 ZIP。"""
+    if tool_name(tool) != BANDIZIP:
+        cmd = zip_command(tool, out_path, opts.password, opts.store_only)
+        rc, _ = run_cmd(cmd, cwd=ex_dir)
+        if rc or not os.path.isfile(out_path):
+            raise RuntimeError(f"{tool_name(tool)} 加密压缩失败（代码 {rc}）")
+        return
     level = "0" if opts.store_only else "5"
     batches = []
     cur, cur_len = [], 0
@@ -216,7 +263,7 @@ def create_zip_crypto(bz, out_path, ex_dir, names, opts, log):
         batches.append(cur)
 
     for bi, batch in enumerate(batches):
-        cmd = [bz, "c" if bi == 0 else "a", "-l:" + level,
+        cmd = [tool, "c" if bi == 0 else "a", "-l:" + level,
                "-p:" + opts.password, "-y", out_path] + batch
         rc, out = run_cmd(cmd, cwd=ex_dir)
         if rc != 0 or not os.path.isfile(out_path):
@@ -240,14 +287,15 @@ def create_zip_aes(out_path, ex_dir, names, opts, log):
 def verify_new_zip(out_path, expected, opts, log):
     """校验新包条目与加密标志，并用正确密码完整解密测试。"""
     with zipfile.ZipFile(out_path) as z:
-        infos = z.infolist()
+        # 7-Zip 也会写入不含数据的目录项，只检查实际文件的加密和完整性。
+        infos = [i for i in z.infolist() if not (i.is_dir() and i.file_size == 0)]
     # WinZip AES 规范将 CRC 字段置 0 以防泄露明文校验值，故 AES 模式先比对条目名与大小，
     # 再由下方的完整密码解密测试验证内容 CRC。
     if opts.enc_mode == "aes":
         got = sorted((i.filename.replace("\\", "/"), i.file_size) for i in infos)
         want = sorted((n, s) for n, s, _ in expected)
     else:
-        got = sorted((i.filename.replace("\\", "/"), i.file_size, i.CRC) for i in infos)
+        got = sorted((zip_entry_name(i).replace("\\", "/"), i.file_size, i.CRC) for i in infos)
         want = sorted(expected)
     if got != want:
         raise RuntimeError("新包条目与原内容不一致")
@@ -255,8 +303,8 @@ def verify_new_zip(out_path, expected, opts, log):
         raise RuntimeError("新包存在未加密条目")
     for i in infos:
         if opts.enc_mode == "aes":
-            # AE-2 扩展字段(0x9901) 标识 WinZip AES 加密
-            if not i.extra.startswith(b"\x01\x99"):
+            aes = zip_extra(i.extra, 0x9901)
+            if len(aes) != 7 or aes[2:5] != b"AE\x03":
                 raise RuntimeError("AES-256 标记缺失: " + i.filename)
         else:
             if i.compress_size < 12:
@@ -264,10 +312,13 @@ def verify_new_zip(out_path, expected, opts, log):
             if opts.store_only and i.compress_size != i.file_size + 12:
                 raise RuntimeError("ZipCrypto 仅存储长度异常: " + i.filename)
 
-    if opts.bz_path:
-        rc, out = run_cmd([opts.bz_path, "t", "-p:" + opts.password, out_path])
-        if rc != 0 or "All OK" not in out:
-            raise RuntimeError("密码完整性测试未通过: " + out.strip()[-240:])
+    if opts.tool_path:
+        rc, out = run_cmd(read_command(opts.tool_path, out_path, opts.password))
+        error = read_error(opts.tool_path, rc, out)
+        if error == "password" and not opts.password.isascii():
+            raise RuntimeError("无法验证新包密码，请尝试使用英文、数字和半角符号作为新密码")
+        if error:
+            raise RuntimeError(f"{tool_name(opts.tool_path)} 新包校验失败（代码 {rc}）")
     elif pyzipper is not None:
         with pyzipper.AESZipFile(out_path) as z:
             z.setpassword(opts.password.encode("utf-8"))
@@ -276,7 +327,7 @@ def verify_new_zip(out_path, expected, opts, log):
                     while f.read(CHUNK):
                         pass
     else:
-        raise RuntimeError("无法校验新包（缺少 Bandizip 与 pyzipper）")
+        raise RuntimeError("无法校验新包（缺少压缩软件与 pyzipper）")
 
 
 def wrong_password_rejected(out_path, password):
@@ -289,12 +340,47 @@ def wrong_password_rejected(out_path, password):
     try:
         with pyzipper.AESZipFile(out_path) as z:
             z.setpassword(wrong.encode("utf-8"))
-            with z.open(z.infolist()[0]) as f:
+            with z.open(next(i for i in z.infolist() if not i.is_dir())) as f:
                 while f.read(CHUNK):
                     pass
         return False, "错误密码竟能完整读取"
     except Exception as e:
         return True, type(e).__name__
+
+
+def save_verified_zip(src, out_zip, opts):
+    """只在新 ZIP 已校验完毕后调用。转换格式时不能沿用 .rar / .7z 后缀。"""
+    folder, name = os.path.split(src)
+    stem, ext = os.path.splitext(name)
+    converting = ext.lower() != ".zip"
+    if opts.replace_original and not converting:
+        os.replace(out_zip, src)
+        return "已替换原文件"
+
+    dest_dir = folder if opts.replace_original else (
+        opts.output_dir or os.path.join(folder, "ZipLock加密输出"))
+    os.makedirs(dest_dir, exist_ok=True)
+    if converting:
+        ext = ".zip"
+    dest = os.path.join(dest_dir, stem + ext)
+    # 同目录可能还有待处理的同名 ZIP；转换时不能覆盖它。
+    overwrite = (not opts.replace_original and opts.overwrite_existing
+                 and not os.path.samefile(folder, dest_dir))
+    if not overwrite:
+        k = 1
+        while os.path.lexists(dest):
+            dest = os.path.join(dest_dir, f"{stem}_加密{k}{ext}")
+            k += 1
+    if opts.replace_original:
+        # 先把校验好的 ZIP 移到源目录。Windows 上若目标已存在，rename 会失败。
+        os.rename(out_zip, dest)
+        try:
+            os.remove(src)
+        except OSError:
+            return f"已生成 {os.path.basename(dest)}，原件未能移除"
+        return f"已替换为 {os.path.basename(dest)}"
+    shutil.move(out_zip, dest)
+    return "已另存: " + os.path.basename(dest)
 
 
 def process_one(src, opts, idx, log, cancel, do_negative_test=False):
@@ -303,6 +389,7 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
         if cancel.is_set():
             raise Cancelled()
 
+    src = os.path.abspath(src)
     name = os.path.basename(src)
     t0 = time.time()
     if not os.path.isfile(src):
@@ -311,25 +398,34 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
         return "error", "0 字节，可能尚未下载完成"
 
     src_entries = None
-    src_encrypted = False
+    use_source_password = opts.allow_encrypted_source
     if src.lower().endswith(".zip"):
         try:
             src_entries = list_zip_entries(src)
-            src_encrypted = bool(src_entries) and all(e[3] & 1 for e in src_entries)
         except Exception as e:
             return "error", "无法读取 ZIP 目录（可能损坏或未下载完成）: %s" % str(e)[:100]
+        encrypted = any(e[3] & 1 for e in src_entries)
+        if encrypted and not opts.allow_encrypted_source:
+            return "skip", "源包已加密，请勾选“允许处理已加密包”并填写源密码"
+        use_source_password = encrypted
+    elif src.lower().endswith((".rar", ".7z")):
+        if not opts.tool_path:
+            return "error", "处理 RAR / 7Z 请先选择 Bandizip、7-Zip 或 WinRAR"
+    else:
+        return "error", "不支持的压缩包格式"
 
-    if src_encrypted and not opts.allow_encrypted_source:
-        return "skip", "源文件已加密，跳过（可勾选“允许处理已加密包”以更换密码）"
-    if src_encrypted and any(not (e[3] & 1) for e in src_entries):
-        return "error", "源文件部分条目加密，状态异常"
+    # RAR / 7Z 可能连文件名都加密，需要在读取目录之前传递源密码。
+    # 与 ZIP 一致，源密码留空时使用新密码，未启用时忽略输入框残留值。
+    pwd_for_src = (opts.source_password or opts.password) if use_source_password else ""
 
     # 先测试源包完整性，避免对半截文件做无谓解压
-    if opts.bz_path:
-        rc, out = run_cmd([opts.bz_path, "t"] +
-                          (["-p:" + (opts.source_password or opts.password)] if src_encrypted else []) + [src])
-        if rc != 0 or "All OK" not in out:
-            return "error", "源包校验失败（损坏/未下载完成或源密码错误）"
+    if opts.tool_path:
+        try:
+            failure = check_source(opts.tool_path, src, pwd_for_src, opts.allow_encrypted_source)
+        except (OSError, ValueError) as exc:
+            return "error", f"无法完成源包校验：{exc}"
+        if failure:
+            return failure
 
     check_cancel()
     parent = os.path.dirname(src)
@@ -339,14 +435,17 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
     out_zip = os.path.join(work, "packed.zip")
     os.makedirs(ex_dir, exist_ok=True)
     try:
-        pwd_for_src = (opts.source_password or opts.password) if src_encrypted else ""
-        ok, err = extract_archive(opts.bz_path, src, ex_dir, pwd_for_src, log)
+        ok, err = extract_archive(opts.tool_path, src, ex_dir, pwd_for_src, log)
         if not ok:
             return "error", err
         check_cancel()
 
         names = collect_files(ex_dir)
         if not names:
+            # WinRAR 打开加密文件头的 7Z 时，密码不符也可能返回 0 且没有输出。
+            if src.lower().endswith(".7z") and tool_name(opts.tool_path) == WINRAR:
+                status = "error" if opts.allow_encrypted_source else "skip"
+                return status, "WinRAR 未解出文件，请检查 7Z 是否为空或需要正确的源密码"
             return "error", "压缩包内没有可解压的文件"
 
         if src_entries is not None:
@@ -364,9 +463,9 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
         if opts.enc_mode == "aes":
             create_zip_aes(out_zip, ex_dir, names, opts, log)
         else:
-            if not opts.bz_path:
-                return "error", "ZipCrypto 模式需要 Bandizip(bz.exe)，请在设置中指定"
-            create_zip_crypto(opts.bz_path, out_zip, ex_dir, names, opts, log)
+            if not opts.tool_path:
+                return "error", "ZipCrypto 模式请先选择 Bandizip、7-Zip 或 WinRAR"
+            create_zip_crypto(opts.tool_path, out_zip, ex_dir, names, opts, log)
         check_cancel()
 
         log("  正在校验新包结构与密码...")
@@ -379,27 +478,14 @@ def process_one(src, opts, idx, log, cancel, do_negative_test=False):
         check_cancel()
 
         # 到这里新包已完全验证，才动源文件
-        if opts.replace_original:
-            os.replace(out_zip, src)
-            note = "已替换原文件 · %s · %.1fs" % (human_size(os.path.getsize(src)), time.time() - t0)
-        else:
-            dest_dir = opts.output_dir or os.path.join(parent, "ZipLock加密输出")
-            os.makedirs(dest_dir, exist_ok=True)
-            dest = os.path.join(dest_dir, name)
-            if os.path.exists(dest) and not opts.overwrite_existing:
-                stem, ext = os.path.splitext(name)
-                k = 1
-                while os.path.exists(os.path.join(dest_dir, "%s_加密%d%s" % (stem, k, ext))):
-                    k += 1
-                dest = os.path.join(dest_dir, "%s_加密%d%s" % (stem, k, ext))
-            shutil.move(out_zip, dest)
-            note = "已另存: %s · %.1fs" % (os.path.basename(dest), time.time() - t0)
+        size = human_size(os.path.getsize(out_zip))
+        action = save_verified_zip(src, out_zip, opts)
+        note = "%s · %s · %.1fs" % (action, size, time.time() - t0)
         log("完成: %s (%s)" % (name, note))
         return "done", note
     except Cancelled:
         return "cancelled", "已取消"
     except Exception as e:
-        log("失败: %s -> %s" % (name, e))
         return "error", str(e)[:180]
     finally:
         # 只清理本次执行的临时目录，绝不触碰源文件
@@ -444,7 +530,8 @@ class JobRunner(threading.Thread):
                 status, note = "cancelled", "已取消"
             except (OSError, subprocess.SubprocessError) as exc:
                 status, note = "error", str(exc)
-                log("失败: " + note)
+            if status in ("skip", "error"):
+                log(STATUS_TEXT[status] + "：" + note)
             if status == "done" and do_neg:
                 self.negative_done = True
             stats[status] += 1
@@ -473,11 +560,17 @@ def cli_main(argv):
     ap.add_argument("--enc", choices=("zipcrypto", "aes"), default="zipcrypto")
     ap.add_argument("--mode", choices=("replace", "copy"), default="replace")
     ap.add_argument("--output", default="")
-    ap.add_argument("--bz", default=find_bandizip())
+    ap.add_argument("--tool", "--bz", help="指定 bz.exe、7z.exe、7zz.exe 或 WinRAR.exe 的路径")
     ap.add_argument("--allow-encrypted", action="store_true")
     ap.add_argument("--source-password", default="")
     ap.add_argument("--report", default="")
     args = ap.parse_args(argv)
+    try:
+        tool = resolve_tool(args.tool) if args.tool else next(iter(discover_tools()), "")
+    except ValueError as exc:
+        ap.error(str(exc))
+    if not args.password:
+        ap.error("新密码不能为空")
 
     files = []
     for p in args.path:
@@ -494,7 +587,7 @@ def cli_main(argv):
         password=args.password, enc_mode=args.enc,
         replace_original=(args.mode == "replace"), output_dir=args.output,
         allow_encrypted_source=args.allow_encrypted,
-        source_password=args.source_password, bz_path=args.bz,
+        source_password=args.source_password, tool_path=tool,
     )
     lines = []
     stats = {"done": 0, "skip": 0, "error": 0, "cancelled": 0}
@@ -530,7 +623,8 @@ class ZipLockGUI:
         self.files = []
         self.path_items = {}
         self.item_paths = {}
-        self.bz_path = find_bandizip()
+        self.tools = discover_tools()
+        self.tool_path = self.tools[0] if self.tools else ""
         self._build_ui()
         self.root.after(100, self._poll)
 
@@ -559,11 +653,13 @@ class ZipLockGUI:
         tk.Label(header, text=APP_NAME, font=font(23, True, "Segoe UI")).pack(side="left", padx=p(10))
         tk.Frame(header, width=1, height=p(20), bg=LINE).pack(side="left", padx=(p(4), p(14)))
         tk.Label(header, text="批量压缩包加密", fg=MUTED).pack(side="left")
-        ttk.Button(header, text="设置 bz.exe", style="Outline.TButton",
-                   command=self.pick_bz).pack(side="right")
-        self.bz_label = tk.Label(header, font=font(13))
-        self.bz_label.pack(side="right", padx=p(16))
-        self._refresh_bz()
+        self.tool_btn = ttk.Button(header, text="压缩软件  ▾", style="Outline.TButton",
+                                   command=self._tool_menu)
+        self.tool_btn.pack(side="right")
+        self.tool_menu = tk.Menu(root, tearoff=False, font=font(13))
+        self.tool_label = tk.Label(header, font=font(13))
+        self.tool_label.pack(side="right", padx=p(16))
+        self._refresh_tool()
         tk.Frame(self.window, bg=LINE, height=1).pack(fill="x")
 
         footer = tk.Frame(self.window, padx=p(24), pady=p(14))
@@ -714,7 +810,7 @@ class ZipLockGUI:
         self._toggle_enc()
 
         output = choices("输出方式", self.mode_var, [(1, "验证后替换"), (0, "另存到文件夹")], self._toggle_mode)
-        self.replace_hint = tk.Label(output, text="校验通过后将覆盖原文件。", fg=MUTED, font=font(12))
+        self.replace_hint = tk.Label(output, text="校验后替换原件，RAR / 7Z 将转为 ZIP。", fg=MUTED, font=font(12))
         self.copy_options = tk.Frame(output)
         row = tk.Frame(self.copy_options)
         row.pack(fill="x", pady=(0, p(6)))
@@ -728,7 +824,7 @@ class ZipLockGUI:
         self.extra.pack(fill="x", expand=True, pady=(p(5), 0))
         tk.Frame(self.extra, height=1, bg=LINE).pack(fill="x", pady=(0, p(7)))
         ttk.Checkbutton(self.extra, text="仅存储，不二次压缩", variable=self.store_var).pack(anchor="w")
-        ttk.Checkbutton(self.extra, text="允许处理已加密包", variable=self.enc_src_var,
+        ttk.Checkbutton(self.extra, text="允许处理已加密包（ZIP / RAR / 7Z）", variable=self.enc_src_var,
                         command=self._toggle_source).pack(anchor="w", pady=(p(6), 0))
         self.source_row = tk.Frame(self.extra)
         tk.Label(self.source_row, text="源密码").pack(side="left", padx=(0, p(8)))
@@ -737,11 +833,11 @@ class ZipLockGUI:
         self.src_pwd_entry.pack(fill="x", expand=True)
         self._toggle_mode()
 
-    def _refresh_bz(self):
-        if self.bz_path:
-            self.bz_label.configure(text="●  Bandizip 已连接", fg=GREEN)
+    def _refresh_tool(self):
+        if self.tool_path:
+            self.tool_label.configure(text=f"●  {tool_name(self.tool_path)} 已连接", fg=GREEN)
         else:
-            self.bz_label.configure(text="●  未找到 Bandizip", fg="#aa6408")
+            self.tool_label.configure(text="●  未选择压缩软件", fg="#aa6408")
 
     def _toggle_pwd(self):
         for entry in (self.pwd_entry, self.pwd2_entry, self.src_pwd_entry):
@@ -903,13 +999,52 @@ class ZipLockGUI:
         if d:
             self.out_var.set(d)
 
-    def pick_bz(self):
-        p = filedialog.askopenfilename(title="选择 Bandizip 控制台程序 bz.exe",
-                                       filetypes=[("bz.exe", "bz.exe"), ("所有文件", "*.*")])
-        if p:
-            self.bz_path = p
-            self._refresh_bz()
-            self._log("已设置 Bandizip: " + p)
+    def _tool_menu(self):
+        menu = self.tool_menu
+        menu.delete(0, "end")
+        for path in self.tools:
+            mark = "✓" if path == self.tool_path else "  "
+            menu.add_command(label=f"{mark}  {tool_name(path)}    {path}",
+                             command=lambda p=path: self._select_tool(p))
+        if self.tools:
+            menu.add_separator()
+        menu.add_command(label="自动检测", command=self._detect_tools)
+        menu.add_command(label="浏览本机程序…", command=self._browse_tool)
+        btn = self.tool_btn
+        try:
+            x = btn.winfo_rootx() + btn.winfo_width() - menu.winfo_reqwidth()
+            menu.tk_popup(x, btn.winfo_rooty() + btn.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _detect_tools(self):
+        found = discover_tools()
+        if found:
+            self.tools = list(dict.fromkeys(found + self.tools))
+            self._select_tool(found[0])
+        else:
+            messagebox.showinfo("未检测到压缩软件", "请选择 Bandizip、7-Zip 或 WinRAR 的安装位置。")
+            self._browse_tool()
+
+    def _browse_tool(self):
+        path = filedialog.askopenfilename(
+            title="选择 Bandizip、7-Zip 或 WinRAR",
+            filetypes=[("压缩软件", "bz.exe Bandizip.exe 7z.exe 7zz.exe 7zFM.exe 7zG.exe WinRAR.exe rar.exe"),
+                       ("应用程序", "*.exe")])
+        if path:
+            self._select_tool(path)
+
+    def _select_tool(self, path):
+        try:
+            path = resolve_tool(path)
+        except ValueError as exc:
+            messagebox.showerror("无法使用该程序", str(exc))
+            return
+        if path not in self.tools:
+            self.tools.append(path)
+        self.tool_path = path
+        self._refresh_tool()
+        self._log(f"已选择 {tool_name(path)}  ·  {path}")
 
     def save_log(self):
         p = filedialog.asksaveasfilename(title="保存日志", defaultextension=".txt",
@@ -930,6 +1065,10 @@ class ZipLockGUI:
         if not self.files:
             messagebox.showwarning("没有文件", "请先添加要处理的压缩包")
             return
+        if not self.tool_path and (self.enc_var.get() == "zipcrypto" or
+                                   any(not f.lower().endswith(".zip") for f in self.files)):
+            messagebox.showwarning("需要压缩软件", "请在右上角选择 Bandizip、7-Zip 或 WinRAR。")
+            return
         if self.mode_var.get() == 0 and not self.out_var.get():
             messagebox.showwarning("缺少输出目录", "请选择另存到的文件夹")
             return
@@ -943,7 +1082,7 @@ class ZipLockGUI:
             allow_encrypted_source=self.enc_src_var.get(),
             source_password=self.src_pwd_var.get(),
             overwrite_existing=self.overwrite_var.get(),
-            bz_path=self.bz_path,
+            tool_path=self.tool_path,
         )
         self.runner = JobRunner(self.files, opts, self.events)
         self._set_busy(True)
@@ -951,7 +1090,7 @@ class ZipLockGUI:
         self._reset_progress("处理中…")
 
     def _set_busy(self, busy):
-        for btn in (self.start_btn, self.add_btn, self.folder_btn, self.remove_btn, self.clear_btn):
+        for btn in (self.start_btn, self.add_btn, self.folder_btn, self.remove_btn, self.clear_btn, self.tool_btn):
             btn.configure(state="disabled" if busy else "normal")
         self.cancel_btn.configure(state="normal" if busy else "disabled")
         if not busy:

@@ -1,107 +1,101 @@
-# ZipLock · 批量解压加密码重压工具
+# ZipLock · 批量压缩包加密
 
-一个面向 Windows 的图形化小工具：把一批压缩包**解压 → 逐文件校验 → 添加密码重新压缩 → 校验 → 替换原件或另存**。
+把 ZIP、RAR、7Z 文件或整个文件夹拖入窗口，批量设置新密码或更换已有密码。**输出统一为加密 ZIP**，支持 Bandizip、7-Zip 和 WinRAR。
 
-它把「给压缩包批量加密码」这件重复劳动固化成一条可复核的流水线：**只有在新压缩包通过完整密码解密与 CRC 校验之后，才会动原文件**；任何一步失败，原件都保持原样。
+**[下载 v1.2.0 免安装包（Windows x64）](https://github.com/Qaaaaar/ZipLock/releases/download/v1.2.0/ZipLock-v1.2.0-win64-portable.zip)** · [单独下载 EXE](https://github.com/Qaaaaar/ZipLock/releases/download/v1.2.0/ZipLock.exe) · [更新记录和校验值](https://github.com/Qaaaaar/ZipLock/releases/tag/v1.2.0)
 
-## 功能介绍
+适用于 Windows 10 / 11（64 位）。免安装包内含程序、使用说明和许可证，无需安装 Python。请在电脑上安装下方任意一款压缩软件。
 
-- **批量导入**：从资源管理器拖入多个文件和文件夹，也可点击按钮选择。自动扫描子文件夹、过滤重复路径，支持 `.zip` / `.rar` / `.7z`
-- **密码设置**：密码输入 + 确认 + 显示/隐藏切换；密码不写死在程序里
-- **两种加密方式**
-  - `ZipCrypto`：传统 ZIP 加密，Bandizip / WinRAR / 7-Zip / 各类手机解压软件普遍兼容，安全性较弱
-  - `AES-256`：WinZip AES 强加密，需 Bandizip / 7-Zip / WinRAR 等较新的软件打开
-- **原文件处理**：「验证后替换原文件」或「另存到指定文件夹（保留原件，重名自动加 `_加密`）」
-- **更换密码**：可勾选「允许处理已加密包」并填写源密码，把旧密码换成新密码
-- **完整校验链**
-  1. 解压前先做源包完整性测试，跳过损坏或未下载完成的半截文件
-  2. 解压后逐文件核对名称、大小、CRC32
-  3. 新包核对条目与加密标志，用正确密码完整解密校验
-  4. 首个成功包额外做一次错误密码反例校验
-- **速度与体积**：默认「仅存储不二次压缩」，图片/视频等已压缩内容处理最快、体积基本不变；也可切换为 Deflate 压缩
-- **使用体验**：后台线程处理不卡界面、进度条、随时取消、带时间戳的运行日志（可保存为 txt）；路径含中文、空格、特殊符号均可正常处理
+> **首次使用建议选择「另存到文件夹」。** 默认的「验证后替换」会在新 ZIP 校验并保存成功后移除原来的 RAR 或 7Z 文件。
 
-## 运行环境
+![ZipLock 主窗口，左侧为文件队列和运行日志，右侧为加密设置](docs/ziplock.png)
 
-- Windows 10 / 11（64 位）
-- **Bandizip**（需要其中的命令行程序 `bz.exe`，用于解压 zip/rar/7z 及生成 ZipCrypto 加密包）
-  - 默认自动查找 `C:\Program Files\Bandizip\bz.exe`、`C:\Program Files (x86)\Bandizip\bz.exe` 与 PATH
-  - 装在其他位置时，可在界面右上角点「设置 bz.exe」手动指定，或设置环境变量 `ZIPLOCK_BZ`
-- Python 3.10+（仅运行源码或自行构建时需要，`pyzipper` 用于 AES-256 打包，`tkinterdnd2` 用于窗口拖放）
+## 快速开始
 
-## 使用方式
+1. 解压免安装包，双击 `ZipLock.exe`。查看右上角的连接状态，需要切换时点击「压缩软件」。
+2. 把文件或文件夹拖入窗口，也可以点击「添加文件」或「添加文件夹」。程序会扫描子文件夹并过滤重复路径。
+3. 输入两次新密码。若要更换已有密码，勾选「允许处理已加密包」，在「源密码」中填写旧密码。
+4. 选择加密方式和输出位置，点击「开始处理」。可在底部查看进度、取消任务，也可保存运行日志。
 
-### 直接运行打包版
+### 选择压缩软件
 
-下载/构建 `dist\ZipLock.exe`，双击打开：
+| 软件 | 可选择的程序 | 注意事项 |
+| --- | --- | --- |
+| Bandizip | `bz.exe` | 选择 `Bandizip.exe` 也会查找同目录下的 `bz.exe` |
+| 7-Zip | `7z.exe` 或 `7zz.exe` | 建议使用完整安装版。选中 `7zFM.exe` 时会查找同目录下的 `7z.exe` |
+| WinRAR | `WinRAR.exe` | 处理 7Z 需要同目录下的 `7zxa.dll`。选择 `Rar.exe` 时会查找同目录下的 `WinRAR.exe` |
 
-1. 把压缩包或文件夹拖到窗口中，松开鼠标加入队列。还可以点击空白拖放区、「添加文件」或「添加文件夹」
-2. 在右侧输入两次压缩密码（可勾选「显示密码」确认）
-3. 选择加密方式与「验证后替换」/「另存到文件夹」
-4. 点击「开始处理」，观察文件列表状态与日志
+启动时优先读取环境变量 `ZIPLOCK_TOOL`，也兼容旧版 `ZIPLOCK_BZ`。未指定时，按 Bandizip、7-Zip、WinRAR 的顺序检查常见安装目录、注册表和 PATH。
 
-### 运行源码
+手动选择仅对本次运行生效。若软件安装在自定义目录，可点击「压缩软件」→「浏览本机程序…」，或将 `ZIPLOCK_TOOL` 设为程序的完整路径。
+
+### 换密码和保留原件
+
+支持处理已知原密码的 ZIP、RAR 和 7Z，包括隐藏文件名的 RAR 和 7Z。每批使用同一个源密码，旧密码不同的文件请分批处理。未勾选「允许处理已加密包」时会跳过识别出的加密包。勾选后若源密码留空，程序会使用新密码尝试读取原件。
+
+| 输出方式 | 输入 `旅行.zip` | 输入 `旅行.rar` 或 `旅行.7z` |
+| --- | --- | --- |
+| 另存到文件夹 | 保留原件，在目标目录生成加密 ZIP | 保留原件，在目标目录生成 `旅行.zip` |
+| 验证后替换（默认） | 校验通过后原位替换 | 在原目录生成 `旅行.zip`，保存成功后移除原件 |
+
+转换格式时，若原目录已有同名 ZIP，程序会使用 `旅行_加密1.zip`、`旅行_加密2.zip` 等名称。另存时默认也会避开重名文件，勾选「另存时覆盖同名文件」可覆盖其他输出目录中的同名文件。
+
+### 加密与校验
+
+- **ZipCrypto** 是默认选项，兼容较多旧版解压软件，加密强度较低。
+- **AES-256** 适合需要更强加密的文件，请确认接收方的解压软件支持 WinZip AES。
+- **仅存储，不二次压缩** 默认开启。图片和视频通常适合保留此选项，需要 Deflate 压缩时可取消勾选。
+
+程序先调用所选软件测试源包，再解压并记录文件名、大小和 CRC32。对于 ZIP，还会对照源包目录核对文件，按格式处理省略 CRC 的 AES 条目。输出前会检查新包的文件清单、加密标记，并使用新密码完整测试。密码错误或校验失败时保留原件。
+
+## 常见问题
+
+- **拖放没有反应怎么办？** 任务进行时队列会锁定。请用普通权限启动 ZipLock，避免与资源管理器的权限级别不同。若源码版提示拖放组件加载失败，请在运行程序的 Python 环境中安装依赖。
+- **WinRAR 没有解出 7Z 文件怎么办？** 检查源密码、文件完整性和 `7zxa.dll`。部分隐藏文件名的 7Z 即使密码错误也可能没有明确的错误码。未解出文件时 ZipLock 会保留原件，可切换到 7-Zip 重试。
+- **源包校验失败怎么办？** 确认文件已下载完整，并用所选压缩软件和原密码单独测试源包。
+- **新密码无法通过校验怎么办？** 不同软件对非 ASCII 密码的编码处理可能不同。可尝试使用英文字母、数字和半角符号设置新密码，源密码仍需按原样输入。
+- **系统自带的解压工具打不开新包怎么办？** 可用较新版 Bandizip、7-Zip 或 WinRAR 打开加密 ZIP。
+
+## 命令行
+
+可将示例中的 `ZipLock.exe` 换成 `python ziplock.py`。示例使用另存模式，保留原件。命令行参数可能出现在进程列表或命令历史中，请勿把真实密码保存在共享脚本中。
+
+```bat
+ZipLock.exe --cli --path "D:\资料" --password "NewPassword" --enc aes --mode copy --output "D:\加密输出" --report "log.txt"
+ZipLock.exe --cli --tool "C:\Program Files\7-Zip\7z.exe" --path "D:\资料\旅行.rar" "D:\资料\照片.7z" --allow-encrypted --source-password "OldPassword" --password "NewPassword" --mode copy --output "D:\加密输出"
+```
+
+| 参数 | 用途 |
+| --- | --- |
+| `--path` | 一个或多个文件、文件夹 |
+| `--password` | 新密码，必填 |
+| `--allow-encrypted`、`--source-password` | 允许处理已加密包并指定原密码 |
+| `--enc` | `zipcrypto`（默认）或 `aes` |
+| `--mode` | `replace`（默认，验证后替换）或 `copy`（另存） |
+| `--output` | 另存目录，省略时使用源文件旁的 `ZipLock加密输出` 文件夹 |
+| `--tool` | 压缩程序路径，兼容旧参数 `--bz` |
+| `--report` | 写入运行日志和处理结果的文本文件 |
+
+## 从源码运行、测试和构建
+
+使用 Python 3.10 或更高版本。主程序位于 `ziplock.py`，界面组件位于 `ziplock_ui.py`，压缩软件适配位于 `archivers.py`。
 
 ```bat
 python -m pip install -r requirements.txt
 python ziplock.py
 ```
 
-### 命令行模式（适合批处理）
+在 Windows 桌面环境运行测试，部分测试会调用本机已安装的压缩软件。
 
 ```bat
-python ziplock.py --cli --path "D:\Downloads\批量压缩包" --password 你的密码 --enc zipcrypto --mode replace --report log.txt
+python -m unittest -v
 ```
 
-常用参数：
-
-| 参数 | 说明 |
-|---|---|
-| `--path` | 一个或多个文件/文件夹 |
-| `--password` | 新压缩密码 |
-| `--enc` | `zipcrypto`（默认）或 `aes` |
-| `--mode` | `replace`（验证后替换原件）或 `copy`（另存） |
-| `--output` | `copy` 模式下的输出目录 |
-| `--bz` | 指定 `bz.exe` 路径 |
-| `--allow-encrypted` / `--source-password` | 处理已加密包并更换密码 |
-| `--report` | 将处理结果写入日志文件 |
-
-## 构建步骤
-
-方式一：直接执行构建脚本（需先把 Python 加入 PATH）：
+运行 `build.bat` 生成 `dist\ZipLock.exe`，也可以安装依赖后手动构建。
 
 ```bat
-build.bat
-```
-
-方式二：手动执行：
-
-```bat
-python -m pip install -r requirements.txt
 python -m PyInstaller --noconfirm --clean --onefile --noconsole --name ZipLock ziplock.py
 ```
-
-构建产物位于 `dist\ZipLock.exe`（单文件，约 17 MB，无需安装 Python 即可运行）。
-
-## 目录结构
-
-```
-ZipLock/
-├── ziplock.py        # 界面逻辑、核心处理与 CLI
-├── ziplock_ui.py     # 界面主题与拖放提示
-├── test_gui.py       # Windows 界面测试（python -m unittest -v test_gui）
-├── requirements.txt  # Python 依赖
-├── build.bat         # Windows 一键构建脚本
-└── LICENSE           # MIT 许可证
-```
-
-## 常见问题
-
-- **无法拖入文件**：处理期间队列锁定，任务结束后可继续添加。请用普通权限启动 ZipLock。若日志提示拖放组件加载失败，源码版请在运行程序的 Python 环境中执行 `python -m pip install -r requirements.txt`，打包版请重新构建或使用新版 EXE。
-- **提示未找到 Bandizip**：安装 Bandizip 后点「设置 bz.exe」，或在环境变量 `ZIPLOCK_BZ` 中填写 `bz.exe` 的完整路径。
-- **某个文件报「源包校验失败」**：多半是文件尚未下载完成或已损坏，等下载完成后重新加入即可；程序不会破坏该文件。
-- **加密后的包用系统自带解压工具打不开**：Windows 资源管理器不支持带密码的 ZIP，请使用 Bandizip / 7-Zip / WinRAR 解压。
-- **想给已经加密的包换密码**：勾选「允许处理已加密包」，并在「源密码」中填写旧密码。
 
 ## 许可证
 
